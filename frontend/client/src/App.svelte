@@ -18,8 +18,20 @@
     Loader2
   } from '@lucide/svelte';
 
+  function linkify(text) {
+    const escaped = String(text)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+    return escaped.replace(/https?:\/\/[^\s"'<>)\\]+/g, (url) => {
+      const clean = url.replace(/[.,;:!?]+$/, '');
+      return `<a href="${clean}" target="_blank" rel="noopener noreferrer" class="text-blue-400 underline break-all">${clean}</a>`;
+    });
+  }
+
   let clientKey = localStorage.getItem('clientKey') || '';
-  let activeTab = 'apis'; // 'apis', 'mcps', 'tools', 'chat', 'key_info'
+  let activeTab = 'chat'; // 'apis', 'mcps', 'tools', 'chat', 'key_info'
 
   let loginKeyInput = '';
   let loginError = '';
@@ -44,6 +56,12 @@
   let chatSending = false;
   let chatError = '';
   let chatScrollEl = null;
+
+  // --- NLP Chat ---
+  function openChat() {
+    activeTab = 'chat';
+    selectedItem = null;
+  }
 
   // Generic provider connection state (per selected platform_internal MCP)
   let provConfig = null; // { provider, name, auth_scheme, requires_redirect, credentials_fields, environments, default_environment, tools }
@@ -434,18 +452,6 @@
       executionResult = { error: err.message };
     } finally {
       executing = false;
-    }
-  }
-
-  // --- NLP Chat ---
-  function openChat() {
-    activeTab = 'chat';
-    selectedItem = null;
-    if (!chatMessages.length) {
-      chatMessages = [{
-        role: 'assistant',
-        text: 'Hi! I can talk to your connected integrations (QuickBooks, Gmail, Notion, WhatsApp). Try: "Show me customers with unpaid balances" or "List my last 5 invoices".'
-      }];
     }
   }
 
@@ -873,14 +879,65 @@
     <!-- Main Content Area -->
     <div class="flex-1 flex flex-col min-w-0">
       <!-- Top Bar -->
-      <header class="h-16 border-b border-slate-800/80 bg-slate-950/40 backdrop-blur-md px-8 flex items-center justify-between sticky top-0 z-30">
-        <div class="flex items-center gap-2 text-sm font-semibold text-slate-300">
-          Client Gateway Access Endpoint: <span class="font-mono text-blue-400 bg-blue-500/10 px-2 py-1 rounded-md border border-blue-500/20">http://localhost:8001/api/v1/client/</span>
-        </div>
+      <header class="h-16 border-b border-slate-800/80 bg-slate-950/40 backdrop-blur-md px-8 flex items-center justify-end sticky top-0 z-30">
+        <!-- Gateway Connected pill with hover dropdown -->
+        <div class="relative group">
+          <button class="flex items-center gap-2 px-3.5 py-1.5 bg-emerald-500/10 border border-emerald-500/30 rounded-full text-xs font-semibold text-emerald-400 hover:bg-emerald-500/20 transition-all cursor-pointer">
+            <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+            Gateway Connected
+            <span class="text-[10px] text-slate-400 ml-1">▼</span>
+          </button>
 
-        <div class="flex items-center gap-2 px-3 py-1 bg-emerald-500/10 border border-emerald-500/20 rounded-full text-xs font-semibold text-emerald-400">
-          <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-          Gateway Connected
+          <!-- Hover Dropdown Menu for Navigation & Endpoint Info -->
+          <div class="absolute right-0 top-full mt-2 w-72 bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl p-3 hidden group-hover:block transition-all z-50">
+            <!-- Gateway Endpoint Info Inside Dropdown -->
+            <div class="p-2.5 mb-2 bg-slate-950 rounded-xl border border-slate-800 space-y-1">
+              <div class="text-[10px] font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
+                <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                Gateway Connected
+              </div>
+              <div class="text-[10px] text-slate-400">Access Endpoint:</div>
+              <div class="text-[10px] font-mono text-blue-400 bg-blue-500/10 p-1.5 rounded-lg border border-blue-500/20 break-all select-all">
+                http://localhost:8001/api/v1/client/
+              </div>
+            </div>
+
+            <div class="text-[10px] font-bold uppercase tracking-wider text-slate-500 px-2 py-1">Navigation Tabs</div>
+            <button 
+              on:click={openChat}
+              class="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition-all {activeTab === 'chat' ? 'bg-blue-600 text-white' : 'text-slate-300 hover:bg-slate-800'}"
+            >
+              <span class="flex items-center gap-2.5"><Bot class="w-4 h-4" /> Ask AI</span>
+              <span class="text-[9px] px-1.5 py-0.5 rounded-full bg-blue-500/20 text-blue-300 font-bold">AI</span>
+            </button>
+            <button 
+              on:click={() => { activeTab = 'apis'; selectedItem = null; }}
+              class="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition-all {activeTab === 'apis' ? 'bg-amber-600 text-white' : 'text-slate-300 hover:bg-slate-800'}"
+            >
+              <span class="flex items-center gap-2.5"><Network class="w-4 h-4" /> 3rd Party APIs</span>
+              <span class="text-[10px] font-bold text-amber-400">{servicesList.length}</span>
+            </button>
+            <button 
+              on:click={() => { activeTab = 'mcps'; selectedItem = null; }}
+              class="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition-all {activeTab === 'mcps' ? 'bg-purple-600 text-white' : 'text-slate-300 hover:bg-slate-800'}"
+            >
+              <span class="flex items-center gap-2.5"><Cpu class="w-4 h-4" /> MCP Integrations</span>
+              <span class="text-[10px] font-bold text-purple-400">{mcpsList.length}</span>
+            </button>
+            <button 
+              on:click={() => { activeTab = 'tools'; selectedItem = null; }}
+              class="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition-all {activeTab === 'tools' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:bg-slate-800'}"
+            >
+              <span class="flex items-center gap-2.5"><Wrench class="w-4 h-4" /> Open Source Tools</span>
+              <span class="text-[10px] font-bold text-emerald-400">{toolsList.length}</span>
+            </button>
+            <button 
+              on:click={() => { activeTab = 'key_info'; selectedItem = null; }}
+              class="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium transition-all {activeTab === 'key_info' ? 'bg-blue-600 text-white' : 'text-slate-300 hover:bg-slate-800'}"
+            >
+              <Key class="w-4 h-4" /> My Credentials
+            </button>
+          </div>
         </div>
       </header>
 
@@ -936,39 +993,62 @@
 
         <!-- Tab: Ask AI -->
         {:else if activeTab === 'chat'}
-          <div class="flex flex-col h-[calc(100vh-8.5rem)]">
-            <div class="mb-4">
-              <h2 class="text-xl font-bold text-white flex items-center gap-2">
-                <Bot class="w-6 h-6 text-blue-400" />
-                Ask AI Assistant
-              </h2>
-              <p class="text-sm text-slate-400">Ask in plain English — the assistant picks the right integration and tool, runs it, and explains the result.</p>
-            </div>
+          {#if chatMessages.length === 0}
+            <!-- Initial Centered Query View -->
+            <div class="flex flex-col items-center justify-center min-h-[calc(100vh-9rem)] max-w-2xl mx-auto text-center px-4">
+              <div class="w-12 h-12 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center text-white shadow-xl shadow-blue-500/20 mb-4">
+                <Bot class="w-6 h-6" />
+              </div>
+              <h1 class="text-2xl font-bold text-white tracking-tight mb-2">What would you like to ask?</h1>
+              <p class="text-sm text-slate-400 mb-8">Ask anything in plain English — assistant executes connected tools & replies instantly.</p>
 
-            <div class="flex-1 min-h-0 bg-slate-950/60 border border-slate-800 rounded-2xl flex flex-col overflow-hidden">
+              <!-- Centered Query Input Box -->
+              <div class="w-full bg-slate-900/90 rounded-2xl p-3 shadow-2xl backdrop-blur-xl border border-slate-700/50 focus-within:border-blue-500/80 transition-all">
+                <textarea
+                  bind:value={chatInput}
+                  rows="2"
+                  placeholder="Type your request… (Enter to send, Shift+Enter for newline)"
+                  class="w-full bg-transparent border-none text-sm text-white placeholder-slate-500 focus:outline-none resize-none px-1"
+                  on:keydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChatMessage(); } }}
+                ></textarea>
+                <div class="flex justify-end pt-1">
+                  <button
+                    on:click={sendChatMessage}
+                    disabled={chatSending || !chatInput.trim()}
+                    class="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs rounded-xl shadow-lg shadow-blue-600/30 transition-all flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <Send class="w-3.5 h-3.5" /> Ask AI
+                  </button>
+                </div>
+                {#if chatError}<p class="mt-2 text-xs text-rose-400 text-left px-1">{chatError}</p>{/if}
+              </div>
+            </div>
+          {:else}
+            <!-- Active Thread View with Bottom Input -->
+            <div class="flex flex-col h-[calc(100vh-6.5rem)] max-w-3xl mx-auto w-full">
               <!-- Messages -->
-              <div class="flex-1 overflow-y-auto p-4 space-y-4" bind:this={chatScrollEl}>
+              <div class="flex-1 overflow-y-auto px-2 py-4 space-y-5" bind:this={chatScrollEl}>
                 {#each chatMessages as msg}
                   <div class="flex {msg.role === 'user' ? 'justify-end' : 'justify-start'}">
-                    <div class="max-w-[78%] rounded-2xl px-4 py-2.5 text-sm shadow-lg {msg.role === 'user' ? 'bg-blue-600 text-white rounded-br-sm' : 'bg-slate-900 border border-slate-800 text-slate-200 rounded-bl-sm'}">
-                      <div class="whitespace-pre-wrap break-words">{msg.text}</div>
+                    <div class="max-w-[82%] rounded-2xl px-4 py-3 text-sm shadow-md {msg.role === 'user' ? 'bg-blue-600 text-white rounded-br-xs' : 'bg-slate-900/90 text-slate-200 rounded-bl-xs'}">
+                      <div class="whitespace-pre-wrap break-words leading-relaxed">{@html linkify(msg.text)}</div>
                       {#if msg.tool_calls && msg.tool_calls.length}
-                        <div class="mt-2 pt-2 border-t border-slate-700 space-y-1">
+                        <div class="mt-2.5 pt-2 border-t border-slate-800 space-y-1">
                           {#each msg.tool_calls as tc, i}
-                            <div class="text-[10px] font-mono text-slate-400">
-                              <span class="text-slate-600">#{i + 1}</span> ⚙️ {tc.mcp_name} → {tc.tool_name}
+                            <div class="text-[10px] font-mono text-slate-400 flex items-center gap-1.5">
+                              <span class="text-slate-500">#{i + 1}</span> ⚙️ {tc.mcp_name} → <span class="text-blue-400">{tc.tool_name}</span>
                             </div>
                           {/each}
                         </div>
                       {:else if msg.tool_call}
-                        <div class="mt-2 pt-2 border-t border-slate-700 text-[10px] font-mono text-slate-400">
-                          ⚙️ {msg.tool_call.mcp_name} → {msg.tool_call.tool_name}
+                        <div class="mt-2.5 pt-2 border-t border-slate-800 text-[10px] font-mono text-slate-400 flex items-center gap-1.5">
+                          ⚙️ {msg.tool_call.mcp_name} → <span class="text-blue-400">{msg.tool_call.tool_name}</span>
                         </div>
                       {/if}
                       {#if msg.tool_result}
                         <details class="mt-2">
-                          <summary class="text-[10px] text-slate-500 cursor-pointer">Raw tool result ({msg.tool_calls?.length || 1} step{(msg.tool_calls?.length || 1) > 1 ? 's' : ''})</summary>
-                          <pre class="mt-1 text-[10px] text-emerald-300 font-mono whitespace-pre-wrap break-all max-h-40 overflow-y-auto">{msg.tool_result}</pre>
+                          <summary class="text-[10px] text-slate-500 hover:text-slate-400 cursor-pointer transition-colors">Raw tool result ({msg.tool_calls?.length || 1} step{(msg.tool_calls?.length || 1) > 1 ? 's' : ''})</summary>
+                          <pre class="mt-1 text-[10px] text-emerald-400 font-mono whitespace-pre-wrap break-all max-h-40 overflow-y-auto bg-slate-950/80 p-2 rounded-lg border border-slate-800/50">{msg.tool_result}</pre>
                         </details>
                       {/if}
                     </div>
@@ -976,47 +1056,35 @@
                 {/each}
                 {#if chatSending}
                   <div class="flex justify-start">
-                    <div class="bg-slate-900 border border-slate-800 rounded-2xl rounded-bl-sm px-4 py-2.5 text-sm text-slate-400 flex items-center gap-2">
-                      <Loader2 class="w-4 h-4 animate-spin" /> Thinking…
+                    <div class="bg-slate-900/90 rounded-2xl rounded-bl-xs px-4 py-3 text-sm text-slate-400 flex items-center gap-2.5 shadow-md">
+                      <Loader2 class="w-4 h-4 animate-spin text-blue-400" /> Thinking…
                     </div>
                   </div>
                 {/if}
               </div>
 
-              <!-- Suggestion chips -->
-              <div class="px-4 pb-2 flex flex-wrap gap-2">
-                {#each ['Show customers with unpaid balances', 'List my last 5 invoices', 'Search Gmail for recent invoices', 'Create a new customer Acme Corp'] as sug}
-                  <button
-                    on:click={() => { chatInput = sug; }}
-                    class="px-2.5 py-1 text-[11px] bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-slate-200 rounded-full transition-colors"
-                  >
-                    {sug}
-                  </button>
-                {/each}
-              </div>
-
-              <!-- Input -->
-              <div class="p-3 border-t border-slate-800 bg-slate-950/40">
-                <div class="flex gap-2">
+              <!-- Input at Bottom -->
+              <div class="pt-3 pb-2 px-1">
+                <div class="bg-slate-900/90 rounded-2xl p-2.5 shadow-2xl backdrop-blur-xl border border-slate-700/50 focus-within:border-blue-500/80 transition-all flex items-center gap-2">
                   <textarea
                     bind:value={chatInput}
-                    rows="2"
-                    placeholder="Type your request… (Enter to send, Shift+Enter for newline)"
-                    class="flex-1 bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white font-mono focus:outline-none focus:border-blue-500 resize-none"
+                    rows="1"
+                    placeholder="Type a message…"
+                    class="flex-1 bg-transparent border-none text-sm text-white placeholder-slate-500 focus:outline-none resize-none px-2 py-1"
                     on:keydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChatMessage(); } }}
                   ></textarea>
                   <button
                     on:click={sendChatMessage}
                     disabled={chatSending || !chatInput.trim()}
-                    class="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs rounded-xl shadow-lg transition-all flex items-center justify-center gap-2 disabled:opacity-50 shrink-0"
+                    class="p-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl shadow-md transition-all disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0"
                   >
-                    <Send class="w-4 h-4" /> Send
+                    <Send class="w-4 h-4" />
                   </button>
                 </div>
-                {#if chatError}<p class="mt-1 text-[11px] text-rose-400">{chatError}</p>{/if}
+                {#if chatError}<p class="mt-1 text-xs text-rose-400 px-2">{chatError}</p>{/if}
               </div>
             </div>
-          </div>
+          {/if}
 
         <!-- Tab 2: MCP Integrations -->
         {:else if activeTab === 'mcps'}

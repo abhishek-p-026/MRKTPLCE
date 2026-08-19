@@ -90,6 +90,12 @@
   function handleLogout() {
     token = '';
     currentUser = null;
+    stats = { users: { total: 0 }, tools: { total: 0 }, mcp_servers: { total: 0 }, third_party_apis: { total: 0 }, client_credentials: { total: 0 }, system_status: "operational" };
+    toolsList = [];
+    mcpsList = [];
+    apisList = [];
+    usersList = [];
+    credentialsList = [];
     localStorage.removeItem('token');
     localStorage.removeItem('currentUser');
   }
@@ -99,29 +105,38 @@
     try {
       const headers = { 'Authorization': `Bearer ${token}` };
 
+      // If the token is invalid/expired, drop it and show the login screen.
+      const authCheck = async (res) => {
+        if (res.status === 401) {
+          await handleLogout();
+          throw new Error('Session expired');
+        }
+        return res;
+      };
+
       // Fetch stats
-      const statsRes = await fetch('/api/v1/dashboard/stats', { headers });
+      const statsRes = await authCheck(await fetch('/api/v1/dashboard/stats', { headers }));
       if (statsRes.ok) stats = await statsRes.json();
 
       // Fetch tools
-      const toolsRes = await fetch('/api/v1/tools', { headers });
+      const toolsRes = await authCheck(await fetch('/api/v1/tools', { headers }));
       if (toolsRes.ok) toolsList = await toolsRes.json();
 
       // Fetch MCPs
-      const mcpsRes = await fetch('/api/v1/mcps', { headers });
+      const mcpsRes = await authCheck(await fetch('/api/v1/mcps', { headers }));
       if (mcpsRes.ok) mcpsList = await mcpsRes.json();
 
       // Fetch 3rd party APIs
-      const apisRes = await fetch('/api/v1/third-party-apis', { headers });
+      const apisRes = await authCheck(await fetch('/api/v1/third-party-apis', { headers }));
       if (apisRes.ok) apisList = await apisRes.json();
 
       // Fetch Client Credentials
-      const credsRes = await fetch('/api/v1/credentials', { headers });
+      const credsRes = await authCheck(await fetch('/api/v1/credentials', { headers }));
       if (credsRes.ok) credentialsList = await credsRes.json();
 
       // Fetch Users if admin
       if (currentUser?.role === 'admin') {
-        const usersRes = await fetch('/api/v1/users', { headers });
+        const usersRes = await authCheck(await fetch('/api/v1/users', { headers }));
         if (usersRes.ok) usersList = await usersRes.json();
       }
     } catch (err) {
