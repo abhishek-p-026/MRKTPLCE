@@ -1,0 +1,46 @@
+{
+  "provider": "whatsapp",
+  "name": "WhatsApp Cloud API",
+  "auth_scheme": "api_key",
+  "auth": {
+    "header_name": "Authorization",
+    "header_prefix": "Bearer ",
+    "credential_field": "access_token",
+    "retry_on_401": true,
+    "extra_query": {}
+  },
+  "credentials_fields": [
+    { "name": "access_token", "label": "Meta Access Token", "type": "password", "secret": true },
+    { "name": "phone_number_id", "label": "Phone Number ID", "type": "text", "secret": false }
+  ],
+  "environments": [
+    { "name": "default", "base_url": "https://graph.facebook.com/v18.0/{phone_number_id}" }
+  ],
+  "default_environment": "default",
+  "realm_id_source": "none",
+  "tools": [
+    {
+      "name": "send_text",
+      "description": "Send a WhatsApp text message.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "to": { "type": "string" },
+          "body": { "type": "string" }
+        },
+        "required": ["to", "body"]
+      },
+      "http": {
+        "method": "POST",
+        "path": "/messages",
+        "body": "{\"messaging_product\":\"whatsapp\",\"to\":\"{to}\",\"type\":\"text\",\"text\":{\"body\":\"{body}\"}}"
+      }
+    },
+    {
+      "name": "list_templates",
+      "description": "List WhatsApp message templates.",
+      "input_schema": { "type": "object", "properties": {} },
+      "http": { "method": "GET", "path": "/message_templates" }
+    }
+  ]
+}

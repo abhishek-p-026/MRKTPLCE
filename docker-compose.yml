@@ -1,0 +1,129 @@
+services:
+  # Admin Backend Service (FastAPI)
+  admin_backend:
+    build:
+      context: .
+      dockerfile: backend/admin/Dockerfile
+    container_name: mrktplc_admin_backend
+    ports:
+      - "8000:8000"
+    environment:
+      - PROJECT_NAME=${PROJECT_NAME:-Agent Orchestration Admin Platform}
+      - SECRET_KEY=${SECRET_KEY:-secret-key-change-this-in-production-agent-mrktplc-2026}
+      - DATABASE_URL=${DATABASE_URL_ADMIN:-sqlite+aiosqlite:///./data/agent_admin.db}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:-}
+      - CORS_ORIGINS=${CORS_ORIGINS:-["http://localhost:5173","http://127.0.0.1:5173","http://localhost:5174","http://127.0.0.1:5174","http://localhost:3000","http://localhost:8000","http://localhost:8001"]}
+      - PROVIDER_OAUTH_REDIRECT_URI=${PROVIDER_OAUTH_REDIRECT_URI:-http://localhost:8001/api/v1/client/providers/callback}
+      - LLM_PROVIDER=${LLM_PROVIDER:-gemini}
+      - LLM_BASE_URL=${LLM_BASE_URL:-}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - LLM_MODEL=${LLM_MODEL:-}
+      - LLM_TIMEOUT=${LLM_TIMEOUT:-60.0}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - AZURE_OPENAI_API_KEY=${AZURE_OPENAI_API_KEY:-}
+    volumes:
+      - ./backend:/app/backend
+      - sqlite_data:/app/backend/admin/data
+      - ./mcp-servers:/mcp-servers
+      - /var/run/docker.sock:/var/run/docker.sock
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8000/\")'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # WhatsApp Bridge (Go) — links your personal WhatsApp via QR scan and
+  # exposes the REST API that whatsapp-mcp-server (stdio, inside the backends)
+  # calls. Store/ dir is shared with the backends through ./mcp-servers mount.
+  whatsapp_bridge:
+    build:
+      context: ./mcp-servers/whatsapp-mcp/whatsapp-bridge
+    container_name: mrktplc_whatsapp_bridge
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./mcp-servers/whatsapp-mcp/whatsapp-bridge:/bridge
+    working_dir: /bridge
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/localhost/8080'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Admin Frontend (Svelte 5 - Port 5173)
+  admin_frontend:
+    build:
+      context: ./frontend/admin
+      dockerfile: Dockerfile
+    container_name: mrktplc_admin_frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      admin_backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Client Backend Service (FastAPI - Port 8001)
+  client_backend:
+    build:
+      context: .
+      dockerfile: backend/client/Dockerfile
+    container_name: mrktplc_client_backend
+    ports:
+      - "8001:8001"
+    environment:
+      - PROJECT_NAME=${PROJECT_NAME_CLIENT:-Agent Client Gateway API}
+      - SECRET_KEY=${SECRET_KEY:-secret-key-change-this-in-production-agent-mrktplc-2026}
+      - DATABASE_URL=${DATABASE_URL_CLIENT:-sqlite+aiosqlite:///../admin/data/agent_admin.db}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:-}
+      - CORS_ORIGINS=${CORS_ORIGINS:-["http://localhost:5173","http://127.0.0.1:5173","http://localhost:5174","http://127.0.0.1:5174","http://localhost:3000","http://localhost:8000","http://localhost:8001"]}
+      - PROVIDER_OAUTH_REDIRECT_URI=${PROVIDER_OAUTH_REDIRECT_URI:-http://localhost:8001/api/v1/client/providers/callback}
+      - LLM_PROVIDER=${LLM_PROVIDER:-gemini}
+      - LLM_BASE_URL=${LLM_BASE_URL:-}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - LLM_MODEL=${LLM_MODEL:-}
+      - LLM_TIMEOUT=${LLM_TIMEOUT:-60.0}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - AZURE_OPENAI_API_KEY=${AZURE_OPENAI_API_KEY:-}
+    volumes:
+      - ./backend:/app/backend
+      - sqlite_data:/app/backend/admin/data
+      - ./mcp-servers:/mcp-servers
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      admin_backend:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8001/\")'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Client Frontend (Svelte 5 - Port 5174)
+  client_frontend:
+    build:
+      context: ./frontend/client
+      dockerfile: Dockerfile
+    container_name: mrktplc_client_frontend
+    ports:
+      - "5174:80"
+    depends_on:
+      client_backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  sqlite_data:

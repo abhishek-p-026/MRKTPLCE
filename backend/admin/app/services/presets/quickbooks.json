@@ -1,0 +1,138 @@
+{
+  "provider": "quickbooks",
+  "name": "QuickBooks Online",
+  "auth_scheme": "oauth2_auth_code",
+  "auth": {
+    "authorize_url": "https://appcenter.intuit.com/app/connect/oauth2",
+    "token_url": "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer",
+    "revoke_url": "https://developer.api.intuit.com/v2/oauth2/tokens/revoke",
+    "scope": "com.intuit.quickbooks.accounting",
+    "refresh": true,
+    "token_rotates": true,
+    "auth_style": "http_basic",
+    "refresh_expires_in_field": "x_refresh_token_expires_in",
+    "retry_on_401": true,
+    "extra_query": { "minorversion": "70" }
+  },
+  "credentials_fields": [
+    { "name": "client_id",     "label": "Intuit Client ID",     "type": "text",     "secret": false },
+    { "name": "client_secret", "label": "Intuit Client Secret", "type": "password", "secret": true  }
+  ],
+  "redirect_uri": "http://localhost:8001/api/v1/client/providers/callback",
+  "environments": [
+    { "name": "sandbox",    "base_url": "https://sandbox-quickbooks.api.intuit.com/v3/company/{realm_id}" },
+    { "name": "production", "base_url": "https://quickbooks.api.intuit.com/v3/company/{realm_id}" }
+  ],
+  "default_environment": "sandbox",
+  "realm_id_source": "callback_query",
+  "tools": [
+    {
+      "name": "list_customers",
+      "description": "List customers (optionally page via limit/start_position).",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "limit": { "type": "integer", "default": 10, "description": "Max results (1-1000)" },
+          "start_position": { "type": "integer", "default": 1 }
+        }
+      },
+      "http": { "method": "GET", "path": "/query", "query": { "query": "SELECT * FROM Customer MAXRESULTS {limit} STARTPOSITION {start_position}" } }
+    },
+    {
+      "name": "get_customer",
+      "description": "Fetch a single customer by Id.",
+      "input_schema": {
+        "type": "object",
+        "properties": { "customer_id": { "type": "string" } },
+        "required": ["customer_id"]
+      },
+      "http": { "method": "GET", "path": "/customer/{customer_id}" }
+    },
+    {
+      "name": "create_customer",
+      "description": "Create a customer. `body` is a QuickBooks Customer object.",
+      "input_schema": {
+        "type": "object",
+        "properties": { "body": { "type": "object" } },
+        "required": ["body"]
+      },
+      "http": { "method": "POST", "path": "/customer", "body": "{body}" }
+    },
+    {
+      "name": "list_accounts",
+      "description": "List accounts (chart of accounts).",
+      "input_schema": {
+        "type": "object",
+        "properties": { "limit": { "type": "integer", "default": 10 } }
+      },
+      "http": { "method": "GET", "path": "/query", "query": { "query": "SELECT * FROM Account MAXRESULTS {limit}" } }
+    },
+    {
+      "name": "list_invoices",
+      "description": "List invoices.",
+      "input_schema": {
+        "type": "object",
+        "properties": { "limit": { "type": "integer", "default": 10 } }
+      },
+      "http": { "method": "GET", "path": "/query", "query": { "query": "SELECT * FROM Invoice MAXRESULTS {limit}" } }
+    },
+    {
+      "name": "get_invoice",
+      "description": "Fetch a single invoice by Id.",
+      "input_schema": {
+        "type": "object",
+        "properties": { "invoice_id": { "type": "string" } },
+        "required": ["invoice_id"]
+      },
+      "http": { "method": "GET", "path": "/invoice/{invoice_id}" }
+    },
+    {
+      "name": "create_invoice",
+      "description": "Create an invoice. `body` is a QuickBooks Invoice object.",
+      "input_schema": {
+        "type": "object",
+        "properties": { "body": { "type": "object" } },
+        "required": ["body"]
+      },
+      "http": { "method": "POST", "path": "/invoice", "body": "{body}" }
+    },
+    {
+      "name": "list_items",
+      "description": "List items (products/services).",
+      "input_schema": {
+        "type": "object",
+        "properties": { "limit": { "type": "integer", "default": 10 } }
+      },
+      "http": { "method": "GET", "path": "/query", "query": { "query": "SELECT * FROM Item MAXRESULTS {limit}" } }
+    },
+    {
+      "name": "list_vendors",
+      "description": "List vendors.",
+      "input_schema": {
+        "type": "object",
+        "properties": { "limit": { "type": "integer", "default": 10 } }
+      },
+      "http": { "method": "GET", "path": "/query", "query": { "query": "SELECT * FROM Vendor MAXRESULTS {limit}" } }
+    },
+    {
+      "name": "get_vendor",
+      "description": "Fetch a single vendor by Id.",
+      "input_schema": {
+        "type": "object",
+        "properties": { "vendor_id": { "type": "string" } },
+        "required": ["vendor_id"]
+      },
+      "http": { "method": "GET", "path": "/vendor/{vendor_id}" }
+    },
+    {
+      "name": "query",
+      "description": "Run an arbitrary Intuit Query API SQL statement (SELECT).",
+      "input_schema": {
+        "type": "object",
+        "properties": { "query": { "type": "string" } },
+        "required": ["query"]
+      },
+      "http": { "method": "GET", "path": "/query", "query": { "query": "{query}" } }
+    }
+  ]
+}

@@ -1,0 +1,499 @@
+{
+    "provider": "notion",
+    "name": "Notion",
+    "auth_scheme": "api_key",
+    "auth": {
+        "header_name": "Authorization",
+        "header_prefix": "Bearer ",
+        "credential_field": "notion_token",
+        "retry_on_401": true,
+        "extra_query": {}
+    },
+    "credentials_fields": [
+        {
+            "name": "notion_token",
+            "label": "Notion Integration Token",
+            "type": "password",
+            "secret": true
+        }
+    ],
+    "environments": [
+        {
+            "name": "default",
+            "base_url": "https://api.notion.com/v1"
+        }
+    ],
+    "default_environment": "default",
+    "realm_id_source": "none",
+    "tools": [
+        {
+            "name": "search",
+            "description": "Search all pages and databases accessible by the integration.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Optional text to search for."
+                    },
+                    "filter": {
+                        "type": "object",
+                        "description": "Filter by object type: {\"value\":\"page\",\"property\":\"object\"} or {\"value\":\"database\",\"property\":\"object\"}."
+                    },
+                    "page_size": {
+                        "type": "integer",
+                        "default": 100
+                    }
+                }
+            },
+            "http": {
+                "method": "POST",
+                "path": "/search",
+                "body": "{body}",
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        },
+        {
+            "name": "create_page",
+            "description": "Create a new Notion page inside a parent page or database. Provide parent + properties; optionally pass content as block_children (array of block objects) to add the body.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "parent": {
+                        "type": "object",
+                        "description": "Parent target, e.g. {\"type\":\"page_id\",\"page_id\":\"...\"} or {\"type\":\"database_id\",\"database_id\":\"...\"}."
+                    },
+                    "properties": {
+                        "type": "object",
+                        "description": "Page property values, e.g. {\"title\":{\"title\":[{\"text\":{\"content\":\"My page\"}}]}}."
+                    },
+                    "children": {
+                        "type": "array",
+                        "description": "Optional block objects for the page body, e.g. [{\"object\":\"block\",\"type\":\"paragraph\",\"paragraph\":{\"rich_text\":[{\"text\":{\"content\":\"Hello\"}}]}}]."
+                    },
+                    "icon": {
+                        "type": "object"
+                    },
+                    "cover": {
+                        "type": "object"
+                    }
+                },
+                "required": [
+                    "parent",
+                    "properties"
+                ]
+            },
+            "http": {
+                "method": "POST",
+                "path": "/pages",
+                "body": {
+                    "parent": "{parent}",
+                    "properties": "{properties}",
+                    "children": "{children}"
+                },
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        },
+        {
+            "name": "get_page",
+            "description": "Retrieve a Notion page by id (metadata + properties, not the body).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "page_id": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "page_id"
+                ]
+            },
+            "http": {
+                "method": "GET",
+                "path": "/pages/{page_id}",
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        },
+        {
+            "name": "update_page",
+            "description": "Update a Notion page's properties, icon, or cover by id.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "page_id": {
+                        "type": "string"
+                    },
+                    "properties": {
+                        "type": "object",
+                        "description": "Property values to change."
+                    },
+                    "archived": {
+                        "type": "boolean"
+                    },
+                    "icon": {
+                        "type": "object"
+                    },
+                    "cover": {
+                        "type": "object"
+                    }
+                },
+                "required": [
+                    "page_id"
+                ]
+            },
+            "http": {
+                "method": "PATCH",
+                "path": "/pages/{page_id}",
+                "body": {
+                    "properties": "{properties}",
+                    "archived": "{archived}",
+                    "icon": "{icon}",
+                    "cover": "{cover}"
+                },
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        },
+        {
+            "name": "delete_page",
+            "description": "Archive (trash) a Notion page by id.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "page_id": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "page_id"
+                ]
+            },
+            "http": {
+                "method": "PATCH",
+                "path": "/pages/{page_id}",
+                "body": "{\"archived\": true}",
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        },
+        {
+            "name": "get_page_content",
+            "description": "List the block children (actual content / body) of a Notion page or block by id.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "block_id": {
+                        "type": "string",
+                        "description": "Page id or block id whose children to list."
+                    },
+                    "page_size": {
+                        "type": "integer",
+                        "default": 100
+                    }
+                },
+                "required": [
+                    "block_id"
+                ]
+            },
+            "http": {
+                "method": "GET",
+                "path": "/blocks/{block_id}/children",
+                "query": {
+                    "page_size": "{page_size}"
+                },
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        },
+        {
+            "name": "append_blocks",
+            "description": "Append block children (content) to a Notion page or block by id.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "block_id": {
+                        "type": "string",
+                        "description": "Page id or block id to append to."
+                    },
+                    "children": {
+                        "type": "array",
+                        "description": "Array of block objects to append, e.g. [{\"object\":\"block\",\"type\":\"paragraph\",\"paragraph\":{\"rich_text\":[{\"text\":{\"content\":\"More text\"}}]}}]."
+                    }
+                },
+                "required": [
+                    "block_id",
+                    "children"
+                ]
+            },
+            "http": {
+                "method": "PATCH",
+                "path": "/blocks/{block_id}/children",
+                "body": {
+                    "children": "{children}"
+                },
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        },
+        {
+            "name": "get_block",
+            "description": "Retrieve a single Notion block by id.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "block_id": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "block_id"
+                ]
+            },
+            "http": {
+                "method": "GET",
+                "path": "/blocks/{block_id}",
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        },
+        {
+            "name": "update_block",
+            "description": "Update a Notion block's content by id (e.g. change a paragraph's text).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "block_id": {
+                        "type": "string"
+                    },
+                    "body": {
+                        "type": "object",
+                        "description": "Block update object, e.g. {\"paragraph\":{\"rich_text\":[{\"text\":{\"content\":\"New text\"}}]}}."
+                    }
+                },
+                "required": [
+                    "block_id",
+                    "body"
+                ]
+            },
+            "http": {
+                "method": "PATCH",
+                "path": "/blocks/{block_id}",
+                "body": "{body}",
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        },
+        {
+            "name": "delete_block",
+            "description": "Delete (trash) a Notion block by id.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "block_id": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "block_id"
+                ]
+            },
+            "http": {
+                "method": "DELETE",
+                "path": "/blocks/{block_id}",
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        },
+        {
+            "name": "get_database",
+            "description": "Retrieve a Notion database by id (schema + title).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "database_id": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "database_id"
+                ]
+            },
+            "http": {
+                "method": "GET",
+                "path": "/databases/{database_id}",
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        },
+        {
+            "name": "query_database",
+            "description": "Query a Notion database by id (rows / pages inside it).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "database_id": {
+                        "type": "string"
+                    },
+                    "filter": {
+                        "type": "object"
+                    },
+                    "sorts": {
+                        "type": "array"
+                    },
+                    "page_size": {
+                        "type": "integer",
+                        "default": 100
+                    }
+                },
+                "required": [
+                    "database_id"
+                ]
+            },
+            "http": {
+                "method": "POST",
+                "path": "/databases/{database_id}/query",
+                "body": {
+                    "filter": "{filter}",
+                    "sorts": "{sorts}",
+                    "page_size": "{page_size}"
+                },
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        },
+        {
+            "name": "create_database",
+            "description": "Create a new Notion database inside a parent page.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "parent": {
+                        "type": "object",
+                        "description": "{\"type\":\"page_id\",\"page_id\":\"...\"}"
+                    },
+                    "title": {
+                        "type": "array",
+                        "description": "Title rich text array."
+                    },
+                    "properties": {
+                        "type": "object",
+                        "description": "Database property schema, e.g. {\"Name\":{\"title\":{}}}."
+                    }
+                },
+                "required": [
+                    "parent",
+                    "title",
+                    "properties"
+                ]
+            },
+            "http": {
+                "method": "POST",
+                "path": "/databases",
+                "body": {
+                    "parent": "{parent}",
+                    "title": "{title}",
+                    "properties": "{properties}"
+                },
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        },
+        {
+            "name": "update_database",
+            "description": "Update a Notion database's title, description, or property schema.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "database_id": {
+                        "type": "string"
+                    },
+                    "title": {
+                        "type": "array"
+                    },
+                    "description": {
+                        "type": "array"
+                    },
+                    "properties": {
+                        "type": "object"
+                    }
+                },
+                "required": [
+                    "database_id"
+                ]
+            },
+            "http": {
+                "method": "PATCH",
+                "path": "/databases/{database_id}",
+                "body": {
+                    "title": "{title}",
+                    "description": "{description}",
+                    "properties": "{properties}"
+                },
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        },
+        {
+            "name": "get_user",
+            "description": "Retrieve a Notion user by id.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "user_id": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "user_id"
+                ]
+            },
+            "http": {
+                "method": "GET",
+                "path": "/users/{user_id}",
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        },
+        {
+            "name": "list_users",
+            "description": "List all users that share a workspace with the integration.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "page_size": {
+                        "type": "integer",
+                        "default": 100
+                    }
+                }
+            },
+            "http": {
+                "method": "GET",
+                "path": "/users",
+                "query": {
+                    "page_size": "{page_size}"
+                },
+                "headers": {
+                    "Notion-Version": "2022-06-28"
+                }
+            }
+        }
+    ]
+}

@@ -1,0 +1,32 @@
+{
+  "provider": "api_key_example",
+  "name": "API-Key HTTP API (example)",
+  "auth_scheme": "api_key",
+  "auth": {
+    "header_name": "X-API-Key",
+    "header_prefix": "",
+    "credential_field": "api_key",
+    "retry_on_401": false,
+    "extra_query": {}
+  },
+  "credentials_fields": [
+    { "name": "api_key", "label": "API Key", "type": "password", "secret": true }
+  ],
+  "environments": [
+    { "name": "default", "base_url": "https://example.com/api" }
+  ],
+  "default_environment": "default",
+  "realm_id_source": "none",
+  "tools": [
+    {
+      "name": "get_resource",
+      "description": "Fetch a resource by id from the example API.",
+      "input_schema": {
+        "type": "object",
+        "properties": { "resource_id": { "type": "string", "default": "1" } },
+        "required": ["resource_id"]
+      },
+      "http": { "method": "GET", "path": "/resources/{resource_id}" }
+    }
+  ]
+}

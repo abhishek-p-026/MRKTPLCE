@@ -1,0 +1,130 @@
+{
+  "provider": "gmail",
+  "name": "Gmail (Google)",
+  "auth_scheme": "oauth2_auth_code",
+  "auth": {
+    "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth",
+    "token_url": "https://oauth2.googleapis.com/token",
+    "revoke_url": "https://oauth2.googleapis.com/revoke",
+    "scope": "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.labels",
+    "refresh": true,
+    "token_rotates": false,
+    "auth_style": "body",
+    "refresh_expires_in_field": "refresh_expires_in",
+    "retry_on_401": true,
+    "extra_authorize_params": { "access_type": "offline", "prompt": "consent" },
+    "extra_query": {}
+  },
+  "credentials_fields": [
+    { "name": "client_id", "label": "Google OAuth Client ID", "type": "text", "secret": false },
+    { "name": "client_secret", "label": "Google OAuth Client Secret", "type": "password", "secret": true }
+  ],
+  "redirect_uri": "http://localhost:8001/api/v1/client/providers/callback",
+  "environments": [
+    { "name": "default", "base_url": "https://gmail.googleapis.com/gmail/v1/users/me" }
+  ],
+  "default_environment": "default",
+  "realm_id_source": "none",
+  "tools": [
+    {
+      "name": "list_messages",
+      "description": "List Gmail messages (optionally limited).",
+      "input_schema": {
+        "type": "object",
+        "properties": { "maxResults": { "type": "integer", "default": 10 } }
+      },
+      "http": { "method": "GET", "path": "/messages", "query": { "maxResults": "{maxResults}" } }
+    },
+    {
+      "name": "search_messages",
+      "description": "Search Gmail messages with a Gmail query (from:, to:, subject:, is:unread, after:2024/01/01…) and optional maxResults.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "q": { "type": "string", "description": "Gmail search query, e.g. 'from:john@example.com is:unread'" },
+          "maxResults": { "type": "integer", "default": 10 }
+        },
+        "required": ["q"]
+      },
+      "http": { "method": "GET", "path": "/messages", "query": { "q": "{q}", "maxResults": "{maxResults}" } }
+    },
+    {
+      "name": "get_message",
+      "description": "Fetch a single Gmail message by id (headers + body).",
+      "input_schema": {
+        "type": "object",
+        "properties": { "message_id": { "type": "string" } },
+        "required": ["message_id"]
+      },
+      "http": { "method": "GET", "path": "/messages/{message_id}", "query": { "format": "full" } }
+    },
+    {
+      "name": "get_message_content",
+      "description": "Get the readable text content of a Gmail message by id (decodes body, strips headers).",
+      "input_schema": {
+        "type": "object",
+        "properties": { "message_id": { "type": "string" } },
+        "required": ["message_id"]
+      },
+      "http": { "method": "GET", "path": "/messages/{message_id}", "query": { "format": "full" }, "transform": "gmail_message_content" }
+    },
+    {
+      "name": "send_message",
+      "description": "Send a raw Gmail message. `body` is a Gmail Users.messages resource with a base64url-encoded `raw` field.",
+      "input_schema": {
+        "type": "object",
+        "properties": { "body": { "type": "object" } },
+        "required": ["body"]
+      },
+      "http": { "method": "POST", "path": "/messages/send", "body": "{body}" }
+    },
+    {
+      "name": "list_labels",
+      "description": "List all Gmail labels (INBOX, SENT, SPAM, custom labels…).",
+      "input_schema": {
+        "type": "object",
+        "properties": {}
+      },
+      "http": { "method": "GET", "path": "/labels" }
+    },
+    {
+      "name": "get_label",
+      "description": "Get a single Gmail label by id.",
+      "input_schema": {
+        "type": "object",
+        "properties": { "label_id": { "type": "string" } },
+        "required": ["label_id"]
+      },
+      "http": { "method": "GET", "path": "/labels/{label_id}" }
+    },
+    {
+      "name": "create_draft",
+      "description": "Create a Gmail draft (save email to send later). `body` is a Users.drafts resource with a message containing a base64url `raw` field.",
+      "input_schema": {
+        "type": "object",
+        "properties": { "body": { "type": "object" } },
+        "required": ["body"]
+      },
+      "http": { "method": "POST", "path": "/drafts", "body": "{body}" }
+    },
+    {
+      "name": "list_drafts",
+      "description": "List Gmail drafts (optionally limited).",
+      "input_schema": {
+        "type": "object",
+        "properties": { "maxResults": { "type": "integer", "default": 10 } }
+      },
+      "http": { "method": "GET", "path": "/drafts", "query": { "maxResults": "{maxResults}" } }
+    },
+    {
+      "name": "get_draft",
+      "description": "Get a single Gmail draft by id.",
+      "input_schema": {
+        "type": "object",
+        "properties": { "draft_id": { "type": "string" } },
+        "required": ["draft_id"]
+      },
+      "http": { "method": "GET", "path": "/drafts/{draft_id}" }
+    }
+  ]
+}

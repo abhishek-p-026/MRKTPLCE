@@ -1,0 +1,65 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+wheels/
+
+# Virtual Environments
+.venv/
+venv/
+ENV/
+env/
+
+# Node.js & Frontend Builds
+node_modules/
+**/node_modules/
+frontend/admin/dist/
+frontend/client/dist/
+dist/
+dist-ssr/
+.svelte-kit/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+!.env.example
+*.pem
+*.key
+
+# Database & SQLite runtime data
+*.db
+*.sqlite
+*.sqlite3
+*.db-shm
+*.db-wal
+agent_admin.db
+
+# Logs & Diagnostics
+*.log
+logs/
+
+# Cloned third-party MCP servers
+mcp-servers/quickbooks-online-mcp-server/
+
+# WhatsApp MCP runtime data
+mcp-servers/whatsapp-mcp/whatsapp-bridge/store/*
+!mcp-servers/whatsapp-mcp/whatsapp-bridge/store/.gitkeep
+mcp-servers/whatsapp-mcp/claude_desktop_config.json
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*.swo
+
