@@ -46,9 +46,6 @@ agent_admin.db
 *.log
 logs/
 
-# Cloned third-party MCP servers
-mcp-servers/quickbooks-online-mcp-server/
-
 # WhatsApp MCP runtime data
 mcp-servers/whatsapp-mcp/whatsapp-bridge/store/*
 !mcp-servers/whatsapp-mcp/whatsapp-bridge/store/.gitkeep
