@@ -151,8 +151,24 @@ async def client_discover_mcp(
             tools = []
         return {"status": "discovered", "transport_type": mcp.transport_type, "capabilities": {"tools": tools, "prompts": [], "resources": []}}
 
+    conn = None
+    if (mcp.config or {}).get("credentials_fields"):
+        conn_result = await db.execute(
+            select(ProviderConnection).where(
+                ProviderConnection.client_credential_id == cred.id,
+                ProviderConnection.mcp_id == mcp.id,
+            )
+        )
+        conn = conn_result.scalar_one_or_none()
+        if not conn or not conn.is_connected:
+            raise HTTPException(status_code=401, detail="Provider not connected for this client")
+        try:
+            await provider_auth.ensure_valid_token_for_server(conn, db, mcp)
+        except provider_auth.ReconnectRequiredError as e:
+            raise HTTPException(status_code=401, detail=str(e))
+
     try:
-        caps = await mcp_runtime.discover_tools(mcp)
+        caps = await mcp_runtime.discover_tools(mcp, conn=conn)
     except mcp_runtime.MCPRuntimeError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:  # noqa: BLE001
@@ -210,8 +226,23 @@ async def client_call_mcp(
             mcp_response = await provider_executor.execute_provider_tool(mcp, tool_name, params, conn)
     else:
         # Real external MCP execution.
+        conn = None
+        if (mcp.config or {}).get("credentials_fields"):
+            conn_result = await db.execute(
+                select(ProviderConnection).where(
+                    ProviderConnection.client_credential_id == cred.id,
+                    ProviderConnection.mcp_id == mcp.id,
+                )
+            )
+            conn = conn_result.scalar_one_or_none()
+            if not conn or not conn.is_connected:
+                raise HTTPException(status_code=401, detail="Provider not connected for this client")
+            try:
+                await provider_auth.ensure_valid_token_for_server(conn, db, mcp)
+            except provider_auth.ReconnectRequiredError as e:
+                raise HTTPException(status_code=401, detail=str(e))
         try:
-            mcp_response = await mcp_runtime.call_tool(mcp, tool_name, params)
+            mcp_response = await mcp_runtime.call_tool(mcp, tool_name, params, conn=conn)
         except mcp_runtime.MCPRuntimeError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:  # noqa: BLE001

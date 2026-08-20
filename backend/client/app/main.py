@@ -189,6 +189,7 @@ async def list_mcps(
             "capabilities": {"tools": _live_catalog_for_mcp(m, db)},
             "status": m.status,
             "enabled": m.id not in disabled_ids,
+            "requires_credentials": _requires_client_credentials(m),
         }
         for m in mcps
     ]
@@ -202,6 +203,25 @@ def _live_catalog_for_mcp(mcp: MCPServer, db: AsyncSession) -> list:
         except provider_config.ProviderConfigError:
             return []
     return list((mcp.capabilities or {}).get("tools") or [])
+
+
+def _requires_client_credentials(mcp: MCPServer) -> bool:
+    """True if the admin declared a client credential schema for this server
+    (any transport) — the client must connect with their own credential
+    before discover/call can reach it."""
+    return bool((mcp.config or {}).get("credentials_fields"))
+
+
+async def _get_client_provider_connection(
+    db: AsyncSession, client_credential_id: int, mcp_id: int
+) -> ProviderConnection | None:
+    result = await db.execute(
+        select(ProviderConnection).where(
+            ProviderConnection.client_credential_id == client_credential_id,
+            ProviderConnection.mcp_id == mcp_id,
+        )
+    )
+    return result.scalar_one_or_none()
 
 
 @app.get("/api/v1/client/mcps/{mcp_id}/tools")
@@ -276,8 +296,18 @@ async def discover_mcp(
             tools = []
         return {"status": "discovered", "transport_type": mcp.transport_type, "capabilities": {"tools": tools, "prompts": [], "resources": []}}
 
+    conn = None
+    if _requires_client_credentials(mcp):
+        conn = await _get_client_provider_connection(db, cred.id, mcp.id)
+        if not conn or not conn.is_connected:
+            raise HTTPException(status_code=401, detail="Provider not connected for this client")
+        try:
+            await provider_auth.ensure_valid_token_for_server(conn, db, mcp)
+        except provider_auth.ReconnectRequiredError as e:
+            raise HTTPException(status_code=401, detail=str(e))
+
     try:
-        caps = await mcp_runtime.discover_tools(mcp)
+        caps = await mcp_runtime.discover_tools(mcp, conn=conn)
     except mcp_runtime.MCPRuntimeError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:  # noqa: BLE001
@@ -332,8 +362,17 @@ async def call_mcp_tool(
                 raise HTTPException(status_code=401, detail=str(e))
             mcp_response = await provider_executor.execute_provider_tool(mcp, tool_name, params, conn)
     else:
+        conn = None
+        if _requires_client_credentials(mcp):
+            conn = await _get_client_provider_connection(db, cred.id, mcp.id)
+            if not conn or not conn.is_connected:
+                raise HTTPException(status_code=401, detail="Provider not connected for this client")
+            try:
+                await provider_auth.ensure_valid_token_for_server(conn, db, mcp)
+            except provider_auth.ReconnectRequiredError as e:
+                raise HTTPException(status_code=401, detail=str(e))
         try:
-            mcp_response = await mcp_runtime.call_tool(mcp, tool_name, params)
+            mcp_response = await mcp_runtime.call_tool(mcp, tool_name, params, conn=conn)
         except mcp_runtime.MCPRuntimeError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:  # noqa: BLE001

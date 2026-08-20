@@ -15,6 +15,7 @@ import re
 from typing import Any
 
 from app.core.config import settings
+from app.core.crypto import cipher
 from app.models.mcp import MCPServer
 from app.models.provider_connection import ProviderConnection
 
@@ -74,6 +75,54 @@ def get_credentials_fields(config: dict) -> list[dict]:
 
 def get_credentials_field_names(config: dict) -> list[str]:
     return [f.get("name") for f in get_credentials_fields(config) if f.get("name")]
+
+
+def _resolve_token(conn: ProviderConnection, key: str) -> str:
+    enc = (conn.tokens_encrypted or {}).get(key, "")
+    if isinstance(enc, str) and enc:
+        try:
+            return cipher.decrypt(enc)
+        except Exception:  # noqa: BLE001
+            return ""
+    return ""
+
+
+def resolve_oauth_access_token(conn: ProviderConnection) -> str:
+    """Decrypt and return the client's OAuth2 access token, for injecting into
+    an outbound request as ``Authorization: Bearer <token>`` (the generic MCP
+    runtime uses this for ``auth_scheme == "oauth2_auth_code"``)."""
+    return _resolve_token(conn, "access_token")
+
+
+def resolve_oauth_refresh_token(conn: ProviderConnection) -> str:
+    """Decrypt and return the client's OAuth2 refresh token.
+
+    Used to hand a locally spawned (stdio) MCP server the long-lived credential
+    it needs, since such a server derives its own access tokens and cannot be
+    given a header."""
+    return _resolve_token(conn, "refresh_token")
+
+
+def resolve_api_key_value(conn: ProviderConnection, config: dict) -> str:
+    """Decrypt and return the client's api_key credential value, for injecting
+    into an outbound request header (platform-internal executor and the
+    generic MCP runtime both use this for ``auth_scheme == "api_key"``)."""
+    auth_cfg = config.get("auth") or {}
+    field = auth_cfg.get("credential_field")
+    if not field:
+        for f in get_credentials_fields(config):
+            if f.get("secret"):
+                field = f.get("name")
+                break
+    if not field:
+        return ""
+    enc = (conn.credentials_encrypted or {}).get(field, "")
+    if isinstance(enc, str) and enc:
+        try:
+            return cipher.decrypt(enc)
+        except Exception:  # noqa: BLE001
+            return enc
+    return enc or ""
 
 
 def requires_redirect(config: dict) -> bool:

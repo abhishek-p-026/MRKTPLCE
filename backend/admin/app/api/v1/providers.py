@@ -10,6 +10,8 @@ platform stores secret values + tokens Fernet-encrypted.
 """
 from __future__ import annotations
 
+import logging
+import os
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -21,7 +23,7 @@ from app.core.crypto import cipher
 from app.core.database import get_db
 from app.api.deps import verify_client_credential
 from app.models.client_credential import ClientCredential
-from app.models.mcp import MCPServer, MCPTransportType
+from app.models.mcp import MCPServer
 from app.models.provider_connection import ProviderConnection
 from app.schemas.provider import (
     ProviderConfigResponse,
@@ -33,14 +35,11 @@ from app.schemas.provider import (
     ProviderStatus,
     ProviderToolPublic,
 )
-from app.services import provider_auth, provider_config
+from app.services import mcp_runtime, provider_auth, provider_config
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/client/providers", tags=["Provider Connections"])
-
-
-def _assert_platform_internal(mcp: MCPServer) -> None:
-    if MCPTransportType(mcp.transport_type) != MCPTransportType.PLATFORM_INTERNAL:
-        raise HTTPException(status_code=400, detail="Selected MCP server is not platform_internal")
 
 
 def _resolve_realm_id(config: dict, conn: ProviderConnection, realm_id_query: str) -> str:
@@ -58,6 +57,23 @@ def _resolve_redirect_uri(config: dict) -> str:
     return config.get("redirect_uri") or provider_config._resolve_redirect_uri(config)
 
 
+def _clear_token_store(mcp: MCPServer, conn: ProviderConnection) -> None:
+    """Drop the file a spawned server persists this client's rotated tokens to.
+
+    That file takes precedence over the credentials we inject, so a stale one
+    would silently override a freshly authorized token and leave the client
+    connected to nothing. Removing it on (dis)connect makes the next spawn pick
+    up whatever the platform just stored.
+    """
+    for path in mcp_runtime.token_store_paths(mcp, conn):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:  # noqa: BLE001
+            logger.warning("could not clear token store %s: %s", path, e)
+
+
 @router.get("/{mcp_id}/config", response_model=ProviderConfigResponse)
 async def get_provider_config(
     mcp_id: int,
@@ -70,7 +86,6 @@ async def get_provider_config(
     mcp = result.scalar_one_or_none()
     if not mcp or mcp.status != "active":
         raise HTTPException(status_code=404, detail="MCP server not found or inactive")
-    _assert_platform_internal(mcp)
     try:
         config = provider_config.load_provider_config(mcp)
     except provider_config.ProviderConfigError as e:
@@ -121,7 +136,6 @@ async def connect_provider(
     mcp = result.scalar_one_or_none()
     if not mcp or mcp.status != "active":
         raise HTTPException(status_code=404, detail="MCP server not found or inactive")
-    _assert_platform_internal(mcp)
     try:
         config = provider_config.load_provider_config(mcp)
     except provider_config.ProviderConfigError as e:
@@ -224,6 +238,9 @@ async def provider_callback(
 
     provider_auth.apply_token_response(conn, token_body, realm_id=realm_id, config=config)
     await db.commit()
+    # A spawned server's own token file outranks anything we inject, so clear it
+    # here — otherwise this freshly authorized token would never be used.
+    _clear_token_store(mcp, conn)
 
     return HTMLResponse(
         "<html><body><script>"
@@ -305,4 +322,7 @@ async def disconnect_provider(
     conn.token_expires_at = datetime.now(timezone.utc)
     conn.refresh_token_expires_at = datetime.now(timezone.utc)
     await db.commit()
+    # Leave no rotated copy of the client's credentials behind on disk.
+    if mcp is not None:
+        _clear_token_store(mcp, conn)
     return {"status": "disconnected"}

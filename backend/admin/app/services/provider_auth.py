@@ -216,6 +216,33 @@ async def ensure_valid_token(
     return conn
 
 
+async def ensure_valid_token_for_server(
+    conn: ProviderConnection | None, db: AsyncSession, mcp
+) -> ProviderConnection | None:
+    """Refresh a soon-to-expire OAuth2 access token for a *generic* MCP server
+    (stdio/sse/streamable-HTTP) before the runtime opens a connection with it.
+
+    Unlike ``ensure_valid_token`` this reads the raw ``mcp.config`` rather than
+    a validated provider config, so it works for servers registered through the
+    simple admin form (which carry no ``tools`` catalog). No-op when there is no
+    connection or the server does not use oauth2.
+    """
+    if conn is None:
+        return None
+    config = mcp.config or {}
+    if config.get("auth_scheme") != "oauth2_auth_code":
+        return conn
+    # Imported here to avoid a circular import at module load.
+    from app.services.mcp_runtime import child_owns_refresh_token
+
+    if child_owns_refresh_token(config):
+        # The spawned server holds the refresh token and rotates it itself.
+        # Refreshing here too would hand out a second rotation of the same
+        # token and revoke whichever copy lost the race.
+        return conn
+    return await ensure_valid_token(conn, db, config)
+
+
 def apply_token_response(
     conn: ProviderConnection, body: dict, realm_id: str, config: dict
 ) -> None:

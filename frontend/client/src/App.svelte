@@ -1,18 +1,15 @@
 <script>
   import { onMount } from 'svelte';
-  import { 
-    Key, 
-    Network, 
-    Cpu, 
-    Wrench, 
-    Play, 
-    ShieldCheck, 
-    LogOut, 
-    Terminal, 
-    CheckCircle2, 
-    Layers, 
+  import {
+    Key,
+    Cpu,
+    Play,
+    ShieldCheck,
+    LogOut,
+    Terminal,
+    CheckCircle2,
+    Layers,
     Zap,
-    Search,
     Bot,
     Send,
     Loader2
@@ -39,9 +36,7 @@
   let clientInfo = null;
 
   // Data Stores for Client
-  let servicesList = [];
   let mcpsList = [];
-  let toolsList = [];
 
   // Playground Execution State
   let selectedItem = null;
@@ -280,8 +275,12 @@
     list_drafts: "Draft list se draft id milegi → get_draft me use karo. Draft ko send karna ho to send_message me uski message id daalo.",
   };
 
-  $: isPlatformInternal = playgroundType === 'mcp' && selectedItem
-    && selectedItem.transport_type === 'platform_internal';
+  // True whenever the selected MCP needs a client-supplied credential before
+  // it can be used — platform_internal providers always do; any other
+  // transport (sse/streamable-http/stdio) does too if the admin declared a
+  // credential schema for it (server.requires_credentials, from the list API).
+  $: needsProviderConnect = playgroundType === 'mcp' && selectedItem
+    && (selectedItem.transport_type === 'platform_internal' || selectedItem.requires_credentials === true);
   $: requiresRedirect = provConfig?.requires_redirect === true;
 
   onMount(async () => {
@@ -293,7 +292,7 @@
   });
 
   function handleProvPopupMessage(e) {
-    if (e.data && e.data.status === 'connected' && isPlatformInternal) {
+    if (e.data && e.data.status === 'connected' && needsProviderConnect) {
       provMsg = 'Connected';
       provFetchStatus();
     }
@@ -356,17 +355,8 @@
     if (!clientKey) return;
     const headers = { 'X-Client-Key': clientKey };
     try {
-      // 1. Fetch 3rd Party API Services
-      const apisRes = await fetch('/api/v1/client/services', { headers });
-      if (apisRes.ok) servicesList = await apisRes.json();
-
-      // 2. Fetch MCP Integrations
       const mcpsRes = await fetch('/api/v1/client/mcps', { headers });
       if (mcpsRes.ok) mcpsList = await mcpsRes.json();
-
-      // 3. Fetch Open Source Tools
-      const toolsRes = await fetch('/api/v1/client/tools', { headers });
-      if (toolsRes.ok) toolsList = await toolsRes.json();
     } catch (err) {
       console.error("Error fetching client services:", err);
     }
@@ -403,12 +393,17 @@
     if (type === 'service') {
       payloadInput = JSON.stringify({ action: "query", params: { limit: 10 } }, null, 2);
     } else if (type === 'mcp') {
-      if (item.transport_type === 'platform_internal') {
-        // Generic provider: fetch its config, then seed the playground from its tool catalog.
+      const needsConn = item.transport_type === 'platform_internal' || item.requires_credentials === true;
+      if (needsConn) {
+        // Fetch the provider's credential schema + connection status so the
+        // "enter your token → Connect" form can render (platform_internal, or
+        // any transport the admin declared credentials_fields for). Once
+        // connected, provFetchStatus()/provDiscover() populate the live tool list.
         provFetchConfig(item.id);
       } else {
-        // stdio/sse MCP: discover the server's real tool list (e.g. all 142
-        // QuickBooks tools) so the dropdown can list every offered tool.
+        // Public/no-auth MCP server: discover its live tool list directly
+        // (e.g. all 142 QuickBooks tools) so the dropdown can list every
+        // offered tool — no client credential needed.
         payloadInput = JSON.stringify({ tool_name: 'default_tool', params: {} }, null, 2);
         mcpDiscover(item.id);
       }
@@ -821,16 +816,7 @@
             <span class="text-[10px] px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-300 font-bold">AI</span>
           </button>
 
-          <button 
-            on:click={() => { activeTab = 'apis'; selectedItem = null; }}
-            class="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all
-              {activeTab === 'apis' ? 'bg-amber-600 text-white shadow-lg shadow-amber-600/20' : 'text-slate-400 hover:text-white hover:bg-slate-900'}"
-          >
-            <span class="flex items-center gap-3"><Network class="w-4 h-4" /> 3rd Party APIs</span>
-            <span class="text-xs px-2 py-0.5 rounded-full bg-slate-800 text-amber-300 font-bold">{servicesList.length}</span>
-          </button>
-
-          <button 
+          <button
             on:click={() => { activeTab = 'mcps'; selectedItem = null; }}
             class="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all
               {activeTab === 'mcps' ? 'bg-purple-600 text-white shadow-lg shadow-purple-600/20' : 'text-slate-400 hover:text-white hover:bg-slate-900'}"
@@ -839,16 +825,7 @@
             <span class="text-xs px-2 py-0.5 rounded-full bg-slate-800 text-purple-300 font-bold">{mcpsList.length}</span>
           </button>
 
-          <button 
-            on:click={() => { activeTab = 'tools'; selectedItem = null; }}
-            class="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all
-              {activeTab === 'tools' ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-600/20' : 'text-slate-400 hover:text-white hover:bg-slate-900'}"
-          >
-            <span class="flex items-center gap-3"><Wrench class="w-4 h-4" /> Open Source Tools</span>
-            <span class="text-xs px-2 py-0.5 rounded-full bg-slate-800 text-emerald-300 font-bold">{toolsList.length}</span>
-          </button>
-
-          <button 
+          <button
             on:click={() => { activeTab = 'key_info'; selectedItem = null; }}
             class="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all
               {activeTab === 'key_info' ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/20' : 'text-slate-400 hover:text-white hover:bg-slate-900'}"
@@ -910,28 +887,14 @@
               <span class="flex items-center gap-2.5"><Bot class="w-4 h-4" /> Ask AI</span>
               <span class="text-[9px] px-1.5 py-0.5 rounded-full bg-blue-500/20 text-blue-300 font-bold">AI</span>
             </button>
-            <button 
-              on:click={() => { activeTab = 'apis'; selectedItem = null; }}
-              class="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition-all {activeTab === 'apis' ? 'bg-amber-600 text-white' : 'text-slate-300 hover:bg-slate-800'}"
-            >
-              <span class="flex items-center gap-2.5"><Network class="w-4 h-4" /> 3rd Party APIs</span>
-              <span class="text-[10px] font-bold text-amber-400">{servicesList.length}</span>
-            </button>
-            <button 
+            <button
               on:click={() => { activeTab = 'mcps'; selectedItem = null; }}
               class="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition-all {activeTab === 'mcps' ? 'bg-purple-600 text-white' : 'text-slate-300 hover:bg-slate-800'}"
             >
               <span class="flex items-center gap-2.5"><Cpu class="w-4 h-4" /> MCP Integrations</span>
               <span class="text-[10px] font-bold text-purple-400">{mcpsList.length}</span>
             </button>
-            <button 
-              on:click={() => { activeTab = 'tools'; selectedItem = null; }}
-              class="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition-all {activeTab === 'tools' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:bg-slate-800'}"
-            >
-              <span class="flex items-center gap-2.5"><Wrench class="w-4 h-4" /> Open Source Tools</span>
-              <span class="text-[10px] font-bold text-emerald-400">{toolsList.length}</span>
-            </button>
-            <button 
+            <button
               on:click={() => { activeTab = 'key_info'; selectedItem = null; }}
               class="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium transition-all {activeTab === 'key_info' ? 'bg-blue-600 text-white' : 'text-slate-300 hover:bg-slate-800'}"
             >
@@ -944,55 +907,8 @@
       <!-- View Content -->
       <main class="flex-1 p-8 max-w-7xl w-full mx-auto overflow-y-auto space-y-6">
 
-        <!-- Tab 1: 3rd Party APIs -->
-        {#if activeTab === 'apis'}
-          <div>
-            <div class="mb-6">
-              <h2 class="text-xl font-bold text-white flex items-center gap-2">
-                <Network class="w-6 h-6 text-amber-400" />
-                Available 3rd Party API Services
-              </h2>
-              <p class="text-sm text-slate-400">Admin-registered 3rd party API services available for client execution.</p>
-            </div>
-
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
-              {#if servicesList.length === 0}
-                <div class="col-span-2 p-8 text-center bg-slate-900/60 border border-slate-800 rounded-2xl text-slate-500">
-                  No 3rd Party API services registered by Admin yet.
-                </div>
-              {/if}
-              {#each servicesList as api}
-                <div class="bg-slate-900/70 border border-slate-800 hover:border-amber-500/40 p-6 rounded-2xl space-y-4 transition-all">
-                  <div class="flex items-center justify-between">
-                    <div>
-                      <h3 class="text-lg font-bold text-white">{api.service_name}</h3>
-                      <span class="text-xs text-amber-400 font-semibold">{api.provider}</span>
-                    </div>
-                    <span class="px-2.5 py-1 text-xs font-medium text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 rounded-md">
-                      {api.status}
-                    </span>
-                  </div>
-
-                  <div class="text-xs text-slate-400 font-mono bg-slate-950 p-2.5 rounded-xl border border-slate-800 truncate">
-                    Endpoint: {api.base_url}
-                  </div>
-
-                  <div class="flex items-center justify-between pt-2">
-                    <span class="text-xs text-slate-500">Rate Limit: {api.rate_limit_rpm} RPM</span>
-                    <button 
-                      on:click={() => openPlayground(api, 'service')}
-                      class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold rounded-xl transition-all"
-                    >
-                      <Play class="w-3.5 h-3.5" /> Call API Service
-                    </button>
-                  </div>
-                </div>
-              {/each}
-            </div>
-          </div>
-
         <!-- Tab: Ask AI -->
-        {:else if activeTab === 'chat'}
+        {#if activeTab === 'chat'}
           {#if chatMessages.length === 0}
             <!-- Initial Centered Query View -->
             <div class="flex flex-col items-center justify-center min-h-[calc(100vh-9rem)] max-w-2xl mx-auto text-center px-4">
@@ -1108,7 +1024,10 @@
                   <div class="flex items-center justify-between">
                     <div>
                       <h3 class="text-lg font-bold text-white">{mcp.name}</h3>
-                      <span class="text-xs text-purple-400 font-semibold uppercase">{mcp.transport_type} Protocol</span>
+                      <span class="text-xs text-purple-400 font-semibold uppercase">{mcp.transport_type === 'websocket' ? 'streamable http' : mcp.transport_type} Protocol</span>
+                      {#if mcp.requires_credentials}
+                        <span class="ml-2 text-[10px] px-1.5 py-0.5 bg-blue-500/10 text-blue-400 border border-blue-500/20 rounded uppercase font-semibold">Requires your credential</span>
+                      {/if}
                     </div>
                     {#if mcp.enabled === false}
                       <span class="px-2.5 py-1 text-xs font-medium text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-md">
@@ -1161,50 +1080,6 @@
           </div>
 
         <!-- Tab 3: Open Source Tools -->
-        {:else if activeTab === 'tools'}
-          <div>
-            <div class="mb-6">
-              <h2 class="text-xl font-bold text-white flex items-center gap-2">
-                <Wrench class="w-6 h-6 text-emerald-400" />
-                Available Open Source Tools
-              </h2>
-              <p class="text-sm text-slate-400">Standalone Python and Docker tools available for client agent execution.</p>
-            </div>
-
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
-              {#if toolsList.length === 0}
-                <div class="col-span-2 p-8 text-center bg-slate-900/60 border border-slate-800 rounded-2xl text-slate-500">
-                  No Open Source tools registered by Admin yet.
-                </div>
-              {/if}
-              {#each toolsList as tool}
-                <div class="bg-slate-900/70 border border-slate-800 hover:border-emerald-500/40 p-6 rounded-2xl space-y-4 transition-all">
-                  <div class="flex items-center justify-between">
-                    <div>
-                      <h3 class="text-lg font-bold text-white">{tool.name}</h3>
-                      <span class="text-xs text-emerald-400 font-semibold">{tool.category}</span>
-                    </div>
-                    <span class="px-2.5 py-1 text-xs font-medium text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 rounded-md">
-                      {tool.execution_type}
-                    </span>
-                  </div>
-
-                  <p class="text-xs text-slate-300">{tool.description || 'No description'}</p>
-
-                  <div class="flex items-center justify-between pt-2">
-                    <span class="text-xs text-slate-500 font-mono">slug: {tool.slug}</span>
-                    <button 
-                      on:click={() => openPlayground(tool, 'tool')}
-                      class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-xl transition-all"
-                    >
-                      <Play class="w-3.5 h-3.5" /> Execute Tool
-                    </button>
-                  </div>
-                </div>
-              {/each}
-            </div>
-          </div>
-
         <!-- Tab 4: My Credentials -->
         {:else if activeTab === 'key_info'}
           <div class="max-w-2xl bg-slate-900/70 border border-slate-800 p-8 rounded-2xl space-y-6">
@@ -1255,7 +1130,7 @@
 
             <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div>
-                {#if isPlatformInternal}
+                {#if needsProviderConnect}
                   <!-- Generic Provider Connect Panel -->
                   <div class="mb-4 p-4 bg-slate-950/80 border border-slate-800 rounded-xl space-y-3">
                     <div class="flex items-center justify-between">
@@ -1331,7 +1206,7 @@
                   </div>
                 {/if}
 
-                {#if !isPlatformInternal && playgroundType === 'mcp' && mcpDiscoveredTools.length}
+                {#if !needsProviderConnect && playgroundType === 'mcp' && mcpDiscoveredTools.length}
                   <div class="mb-4">
                     <label class="block text-[10px] font-semibold text-slate-400 uppercase tracking-wider mb-1">
                       Tool ({mcpDiscoveredTools.length} offered)

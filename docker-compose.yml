@@ -125,5 +125,30 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # Prints the ready-to-open URLs once everything is up, then exits. The
+  # frontends are nginx-served static builds, so nothing else in this stack
+  # announces where to point your browser.
+  startup_banner:
+    image: alpine:3.20
+    container_name: mrktplc_startup_banner
+    depends_on:
+      - admin_frontend
+      - client_frontend
+    restart: "no"
+    command: >
+      sh -c "
+      echo '';
+      echo '================================================';
+      echo '   MRKTPLCE is ready! Open in your browser:';
+      echo '================================================';
+      echo '  Admin Frontend    -> http://localhost:5173';
+      echo '  Client Frontend   -> http://localhost:5174';
+      echo '  Admin Backend API -> http://localhost:8000/docs';
+      echo '  Client Backend API-> http://localhost:8001/docs';
+      echo '  WhatsApp Bridge   -> http://localhost:8080';
+      echo '================================================';
+      echo '';
+      "
+
 volumes:
   sqlite_data:

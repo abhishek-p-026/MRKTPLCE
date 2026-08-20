@@ -265,8 +265,24 @@ async def _execute_tool(
                 return {"isError": True, "error": str(e)}
             return await provider_executor.execute_provider_tool(mcp, tool_name, params, conn)
 
+    conn = None
+    if (mcp.config or {}).get("credentials_fields"):
+        conn_result = await db.execute(
+            select(ProviderConnection).where(
+                ProviderConnection.client_credential_id == cred.id,
+                ProviderConnection.mcp_id == mcp.id,
+            )
+        )
+        conn = conn_result.scalar_one_or_none()
+        if not conn or not conn.is_connected:
+            return {"isError": True, "error": "Provider not connected for this client"}
+        try:
+            await provider_auth.ensure_valid_token_for_server(conn, db, mcp)
+        except provider_auth.ReconnectRequiredError as e:
+            return {"isError": True, "error": str(e)}
+
     try:
-        return await mcp_runtime.call_tool(mcp, tool_name, params)
+        return await mcp_runtime.call_tool(mcp, tool_name, params, conn=conn)
     except mcp_runtime.MCPRuntimeError as e:
         return {"isError": True, "error": str(e)}
     except Exception as e:  # noqa: BLE001
