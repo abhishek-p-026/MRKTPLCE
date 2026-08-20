@@ -51,6 +51,11 @@
   let chatSending = false;
   let chatError = '';
   let chatScrollEl = null;
+  // Durable chat history (per client, stored on the data plane)
+  let chatThreads = []; // [{thread_id, title, message_count, last_message, updated_at}]
+  let currentThreadId = null;
+  let chatLoadingThreads = false;
+  let chatLoadingHistory = false;
 
   // --- NLP Chat ---
   function openChat() {
@@ -341,6 +346,10 @@
     clientKey = '';
     clientInfo = null;
     localStorage.removeItem('clientKey');
+    chatMessages = [];
+    chatThreads = [];
+    currentThreadId = null;
+    chatError = '';
   }
 
   async function verifyAndFetchAll() {
@@ -368,6 +377,56 @@
       if (mcpsRes.ok) mcpsList = await mcpsRes.json();
     } catch (err) {
       console.error("Error fetching client services:", err);
+    }
+    await loadChatThreads();
+  }
+
+  async function loadChatThreads() {
+    if (!clientKey) return;
+    try {
+      chatLoadingThreads = true;
+      const res = await fetch('/api/v1/client/chat/threads', {
+        headers: { 'X-Client-Key': clientKey }
+      });
+      if (res.ok) chatThreads = await res.json();
+    } catch (err) {
+      console.error("Error loading chat threads:", err);
+    } finally {
+      chatLoadingThreads = false;
+    }
+  }
+
+  function newChat() {
+    currentThreadId = null;
+    chatMessages = [];
+    chatError = '';
+  }
+
+  async function openThread(threadId) {
+    if (chatLoadingHistory) return;
+    try {
+      chatLoadingHistory = true;
+      currentThreadId = threadId;
+      const res = await fetch(`/api/v1/client/chat/history?thread_id=${encodeURIComponent(threadId)}`, {
+        headers: { 'X-Client-Key': clientKey }
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        throw new Error(errData?.detail || `Failed to load history (${res.status})`);
+      }
+      const messages = await res.json();
+      chatMessages = messages.map(m => ({
+        role: m.role,
+        text: m.content,
+        tool_calls: m.tool_calls || [],
+        tool_call: (m.tool_calls && m.tool_calls[0]) || null,
+        tool_result: (m.tool_results && m.tool_results.length) ? JSON.stringify(m.tool_results) : null
+      }));
+      scrollChat();
+    } catch (err) {
+      chatError = err.message;
+    } finally {
+      chatLoadingHistory = false;
     }
   }
 
@@ -478,7 +537,7 @@
       const res = await fetch('/api/v1/client/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Client-Key': clientKey },
-        body: JSON.stringify({ message: text })
+        body: JSON.stringify({ message: text, thread_id: currentThreadId })
       });
       let data = null;
       try { data = await res.json(); } catch (e) { data = null; }
@@ -487,6 +546,7 @@
       }
       const taskId = data.task_id;
       if (!taskId) throw new Error('No task_id returned');
+      if (data.thread_id) currentThreadId = data.thread_id;
 
       // 2. Poll for the result
       let result = null;
@@ -520,6 +580,7 @@
     } finally {
       chatSending = false;
       scrollChat();
+      loadChatThreads();
     }
   }
 
@@ -1094,7 +1155,42 @@
 
         <!-- Tab: Ask AI -->
         {#if activeTab === 'chat'}
-          {#if chatMessages.length === 0}
+          <div class="flex-1 flex min-h-0 gap-4 w-full h-full">
+            <!-- Chat history sidebar -->
+            <aside class="w-64 shrink-0 hidden md:flex flex-col min-h-0 rounded-2xl bg-slate-900/60 border border-slate-800/60 overflow-hidden">
+              <div class="p-3 border-b border-slate-800 flex items-center justify-between">
+                <span class="text-xs font-semibold text-slate-300 uppercase tracking-wider">History</span>
+                <button on:click={newChat} class="text-[10px] px-2 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium transition-all cursor-pointer">New chat</button>
+              </div>
+              <div class="flex-1 overflow-y-auto p-2 space-y-1">
+                {#if chatLoadingThreads && chatThreads.length === 0}
+                  <div class="text-[11px] text-slate-500 text-center py-4">Loading…</div>
+                {:else if chatThreads.length === 0}
+                  <div class="text-[11px] text-slate-500 text-center py-4">No saved chats yet</div>
+                {:else}
+                  {#each chatThreads as thread}
+                    <button
+                      on:click={() => openThread(thread.thread_id)}
+                      class="w-full text-left px-2.5 py-2 rounded-lg transition-all cursor-pointer {currentThreadId === thread.thread_id ? 'bg-blue-600/20 border border-blue-500/40' : 'hover:bg-slate-800 border border-transparent'}"
+                    >
+                      <div class="text-xs text-slate-200 truncate">{thread.title || 'Untitled chat'}</div>
+                      <div class="text-[10px] text-slate-500 truncate mt-0.5">
+                        {thread.message_count} messages · {new Date(thread.updated_at).toLocaleString()}
+                      </div>
+                    </button>
+                  {/each}
+                {/if}
+              </div>
+            </aside>
+
+            <!-- Chat column -->
+            <div class="flex-1 flex flex-col min-h-0 w-full h-full">
+              <!-- Mobile-only: new chat shortcut -->
+              <div class="flex md:hidden items-center justify-between pb-2">
+                <button on:click={newChat} class="text-[10px] px-2 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium transition-all cursor-pointer">New chat</button>
+                <span class="text-[10px] text-slate-500">{chatThreads.length} saved {chatThreads.length === 1 ? 'chat' : 'chats'}</span>
+              </div>
+              {#if chatMessages.length === 0}
             <!-- Initial Centered Query View -->
             <div class="flex-1 flex flex-col items-center justify-center max-w-3xl mx-auto text-center px-4 w-full my-auto">
               <div class="w-12 h-12 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center text-white shadow-xl shadow-blue-500/20 mb-4">
@@ -1186,6 +1282,8 @@
               </div>
             </div>
           {/if}
+            </div>
+          </div>
 
         <!-- Tab 2: MCP Integrations -->
         {:else if activeTab === 'mcps'}

@@ -88,19 +88,31 @@
 │  owner_id = client_credential_id                                             │
 │  status = queued                                                             │
 │                                                                              │
+│  DURABLE HISTORY (data plane — agent_client.db):                            │
+│                                                                              │
+│  thread_id = payload.thread_id (existing) or generated (new thread)          │
+│       │                                                                      │
+│       ▼                                                                      │
+│  get_or_create_thread()  →  chat_threads row (ownership-verified)            │
+│       │                                                                      │
+│       ▼                                                                      │
+│  add_message("user")     →  chat_messages row  ← persisted NOW, before the  │
+│                               background task even starts                    │
+│                                                                              │
 │  IMPORTANT:                                                                  │
 │  Task is associated with the authenticated client.                           │
 │  Another client cannot read this task.                                       │
 └──────────────────────────────────┬───────────────────────────────────────────┘
-                                   │
-                                   │ Immediate HTTP response
-                                   ▼
-                         ┌──────────────────────┐
-                         │ {                    │
-                         │   task_id: "abc123", │
-                         │   status: "queued"   │
-                         │ }                    │
-                         └──────────┬───────────┘
+                                    │
+                                    │ Immediate HTTP response
+                                    ▼
+                          ┌──────────────────────┐
+                          │ {                    │
+                          │   task_id: "abc123", │
+                          │   status: "queued",  │
+                          │   thread_id: "a1b2"  │
+                          │ }                    │
+                          └──────────┬───────────┘
                                     │
                                     │ Async processing starts
                                     ▼
@@ -539,6 +551,18 @@
 │  reply                                                                      │
 │  tool_calls                                                                 │
 │  tool_results                                                               │
+│                                                                              │
+│  ON COMPLETION → ALSO PERSISTED (data plane — agent_client.db):             │
+│       │                                                                      │
+│       ▼                                                                      │
+│  add_message("assistant") → chat_messages row (reply + tool_calls +         │
+│                              tool_results)                                   │
+│  (on exception → add_message("error") with the failure text)                 │
+│                                                                              │
+│  DURABLE HISTORY ENDPOINTS (owner-scoped):                                   │
+│    GET    /api/v1/client/chat/threads                                        │
+│    GET    /api/v1/client/chat/history?thread_id=<id>&limit=<n>               │
+│    DELETE /api/v1/client/chat/history?thread_id=<id>                         │
 └──────────────────────────────────┬───────────────────────────────────────────┘
                                    │
                                    │ GET /client/chat/{task_id}

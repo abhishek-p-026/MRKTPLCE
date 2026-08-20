@@ -27,12 +27,16 @@ async def lifespan(app: FastAPI):
     from app.models.client_credential import ClientCredential
     from app.models.provider_connection import ProviderConnection
     from app.models.client_mcp_access import ClientMCPAccess
+    from app.models.chat import ChatThread, ChatMessage
 
     control_tables = [
         User.__table__, OpenSourceTool.__table__, MCPServer.__table__,
         ThirdPartyAPI.__table__, ClientCredential.__table__,
     ]
-    data_tables = [ProviderConnection.__table__, ClientMCPAccess.__table__]
+    data_tables = [
+        ProviderConnection.__table__, ClientMCPAccess.__table__,
+        ChatThread.__table__, ChatMessage.__table__,
+    ]
 
     # Fresh-clone safe: init_db creates the file + empty tables only if the
     # database is absent; an existing database is preserved as-is.

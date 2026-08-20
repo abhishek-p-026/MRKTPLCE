@@ -702,18 +702,29 @@ Revoke tokens (best-effort), clear stored tokens, mark disconnected.
 
 ## 2.7 NLP Chat
 
+Chat runs as an async task (polled via `task_id`) **and** is durably persisted
+on the data plane (`agent_client.db`, `chat_threads` / `chat_messages`) per
+client credential — so conversation history survives restarts, unlike the
+in-memory task registry (600 s TTL).
+
 ### POST `/api/v1/client/chat`
-Submit an async chat task. Returns immediately with a `task_id`.
+Submit an async chat task. Persists the user message and (later) the assistant
+reply/error. Returns immediately with a `task_id` plus the resolved
+`thread_id` (omit it to start a new conversation).
 
 **Request body**
 ```json
-{ "message": "Send a WhatsApp text to 919876543210 saying hello" }
+{ "message": "Send a WhatsApp text to 919876543210 saying hello", "thread_id": "a1b2c3..." }
 ```
+`thread_id` optional — when given it must belong to the calling client
+(foreign ids → **404**); when omitted a new thread is created (title = first
+user message).
+
 **Response `202`-style (`200 OK`)**
 ```json
-{ "task_id": "4f2a9c1e5b3d4f8a9b0c1d2e3f4a5b6c", "status": "queued" }
+{ "task_id": "4f2a9c1e5b3d4f8a9b0c1d2e3f4a5b6c", "status": "queued", "thread_id": "a1b2c3..." }
 ```
-**400** `{"detail": "message is required"}` · **401** invalid key.
+**400** `{"detail": "message is required"}` · **401** invalid key · **404** `{"detail": "Thread not found or does not belong to this client"}`.
 
 ### GET `/api/v1/client/chat/{task_id}`
 Poll the task until `status` is `done` or `error` (TTL 600 s). Owner-scoped — only the issuing client can read it.
@@ -747,6 +758,60 @@ Poll the task until `status` is `done` or `error` (TTL 600 s). Owner-scoped — 
 }
 ```
 **404** `{"detail": "Chat task not found or expired"}`.
+
+### GET `/api/v1/client/chat/threads`
+List the calling client's saved conversations, newest-activity first.
+
+**Response `200 OK`**
+```json
+[
+  {
+    "thread_id": "a1b2c3...",
+    "title": "Send a WhatsApp text to 919876543210",
+    "message_count": 2,
+    "last_message": "Sent your WhatsApp message to 919876543210.",
+    "created_at": "2026-08-21T10:00:00+00:00",
+    "updated_at": "2026-08-21T10:00:05+00:00"
+  }
+]
+```
+
+### GET `/api/v1/client/chat/history?thread_id=<id>&limit=<n>`
+Read back one thread's messages, oldest-first. Owner-scoped.
+
+**Query params** — `thread_id` (required), `limit` (default `100`, max `500`).
+
+**Response `200 OK`**
+```json
+[
+  {
+    "id": 1,
+    "role": "user",
+    "content": "Send a WhatsApp text to 919876543210 saying hello",
+    "tool_calls": [],
+    "tool_results": [],
+    "created_at": "2026-08-21T10:00:00+00:00"
+  },
+  {
+    "id": 2,
+    "role": "assistant",
+    "content": "Sent your WhatsApp message to 919876543210.",
+    "tool_calls": [{ "mcp_id": 2, "mcp_name": "WhatsApp (Personal)", "tool_name": "send_text", "params": {} }],
+    "tool_results": [ "{\"result\":{\"success\":true,\"message\":\"Message sent\"},\"status\":200}" ],
+    "created_at": "2026-08-21T10:00:05+00:00"
+  }
+]
+```
+**404** `{"detail": "Thread not found or does not belong to this client"}`.
+
+### DELETE `/api/v1/client/chat/history?thread_id=<id>`
+Delete a thread and all its messages. Owner-scoped.
+
+**Response `200 OK`**
+```json
+{ "status": "deleted", "thread_id": "a1b2c3..." }
+```
+**404** `{"detail": "Thread not found or does not belong to this client"}`.
 
 ---
 

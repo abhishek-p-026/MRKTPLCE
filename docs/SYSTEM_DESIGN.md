@@ -144,6 +144,8 @@
        ├────────────────────────────────────────────────────┤
        │ provider_connections                               │
        │ client_mcp_access                                  │
+       │ chat_threads                                       │
+       │ chat_messages                                      │
        └────────────────────────────────────────────────────┘
 
 Relationships:
@@ -151,6 +153,8 @@ Relationships:
   mcp_servers ───────────────────────▶ provider_connections
   client_credentials ────────────────▶ client_mcp_access
   mcp_servers ───────────────────────▶ client_mcp_access
+  client_credentials ────────────────▶ chat_threads
+  chat_threads ──────────────────────▶ chat_messages
 ```
 
 ### 3.1 Control/Data Plane Split
@@ -173,6 +177,8 @@ Relationships:
 ├──────────────────────────────────────────────────────┤
 │ provider_connections                                 │
 │ client_mcp_access                                    │
+│ chat_threads                                         │
+│ chat_messages                                        │
 └──────────────────────────────────────────────────────┘
 
 client_credentials ────────┐
@@ -182,6 +188,9 @@ mcp_servers ────────────────┘
 client_credentials ────────┐
                             ├──▶ client_mcp_access
 mcp_servers ────────────────┘
+
+client_credentials ────────▶ chat_threads
+chat_threads ──────────────▶ chat_messages
 ```
 
 > `init_db()` creates only the tables belonging to each engine. A misrouted query fails loudly instead of silently creating/reading a shadow table.
@@ -969,16 +978,16 @@ MRKTPLCE/
 │   ├── admin/
 │   │   └── app/
 │   │       ├── core/          # config, crypto, database, security, logging
-│   │       ├── models/        # SQLAlchemy models
+│   │       ├── models/        # SQLAlchemy models (incl. ChatThread/ChatMessage)
 │   │       ├── schemas/       # Pydantic schemas
 │   │       ├── api/v1/        # API routers
-│   │       ├── services/      # runtime, providers, chat, access
+│   │       ├── services/      # runtime, providers, chat, chat_history, access
 │   │       ├── seed.py
 │   │       └── registry.py
 │   │
 │   └── client/
 │       └── app/
-│           ├── main.py
+│           ├── main.py        # gateway + chat history endpoints (/chat/threads, /chat/history)
 │           └── services/
 │               └── chat_tasks.py
 │
