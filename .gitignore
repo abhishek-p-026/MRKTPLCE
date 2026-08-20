@@ -35,13 +35,13 @@ yarn-error.log*
 *.key
 
 # Database & SQLite runtime data
-*.db
+# *.db
 *.sqlite
 *.sqlite3
 *.db-shm
 *.db-wal
-agent_admin.db
-agent_client.db
+# agent_admin.db
+# agent_client.db
 
 # Logs & Diagnostics
 *.log
