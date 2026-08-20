@@ -1,12 +1,12 @@
 """Provider config loading, validation, and HTTP-request template rendering.
 
 A ``platform_internal`` MCPServer carries its full provider contract in
-``MCPServer.config`` (a JSON document — see ``services/presets/quickbooks.json``
-for the canonical example). This module is the single source of truth for
-interpreting that config: it validates it, exposes the public tool catalog,
-and renders a tool's ``http`` template into a concrete httpx request
-({method, url, params, headers, json_body}) with ``{arg}``/``{realm_id}``
-substitution.
+``MCPServer.config`` (a JSON document with a ``tools`` list — the canonical
+example is the QuickBooks provider config). This module is the single source
+of truth for interpreting that config: it validates it, exposes the public
+tool catalog, and renders a tool's ``http`` template into a concrete httpx
+request ({method, url, params, headers, json_body}) with
+``{arg}``/``{realm_id}`` substitution.
 """
 from __future__ import annotations
 

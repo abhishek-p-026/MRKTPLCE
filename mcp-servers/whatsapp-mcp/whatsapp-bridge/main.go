@@ -7,9 +7,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"image"
-	"image/color"
-	"image/png"
 	"io"
 	"log/slog"
 	"math"
@@ -132,15 +129,15 @@ type MessageStore struct {
 	db *sql.DB
 }
 
-// Initialize message store
-func NewMessageStore() (*MessageStore, error) {
+// Initialize message store in a per-session directory
+func NewMessageStore(dir string) (*MessageStore, error) {
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
 	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on")
+	db, err := sql.Open("sqlite3", "file:"+filepath.Join(dir, "messages.db")+"?_foreign_keys=on")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
 	}
@@ -659,7 +656,7 @@ func (d *MediaDownloader) GetMediaType() whatsmeow.MediaType {
 }
 
 // Function to download media from a message
-func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
+func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID, storeDir string) (bool, string, string, string, error) {
 	// Query the database for the message
 	var mediaType, filename, url string
 	var mediaKey, fileSHA256, fileEncSHA256 []byte
@@ -667,7 +664,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var err error
 
 	// First, check if we already have this file
-	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
+	chatDir := filepath.Join(storeDir, "media", strings.ReplaceAll(chatJID, ":", "_"))
 	localPath := ""
 
 	// Get media info from the database
@@ -780,35 +777,11 @@ func extractDirectPathFromURL(url string) string {
 	return "/" + pathPart
 }
 
-// saveQRPNG renders a QR code to a PNG file with a quiet zone so it scans reliably.
+// saveQRPNG renders a QR code to a PNG file using the built-in rsc.io/qr encoder
+// which correctly handles the white quiet zone border for reliable scanning.
 func saveQRPNG(code *qr.Code, path string) error {
-	scale := code.Scale
-	if scale == 0 {
-		scale = 8
-	}
-	border := scale * 4
-	width := code.Size*scale + border*2
-	img := image.NewGray(image.Rect(0, 0, width, width))
-	for y := 0; y < code.Size; y++ {
-		for x := 0; x < code.Size; x++ {
-			bit := (code.Bitmap[y*code.Stride+x/8] >> uint(7-x%8)) & 1
-			col := byte(255)
-			if bit == 1 {
-				col = 0
-			}
-			for dy := 0; dy < scale; dy++ {
-				for dx := 0; dx < scale; dx++ {
-					img.SetGray(border+x*scale+dx, border+y*scale+dy, color.Gray{Y: col})
-				}
-			}
-		}
-	}
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return png.Encode(f, img)
+	code.Scale = 8
+	return os.WriteFile(path, code.PNG(), 0644)
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
@@ -837,263 +810,460 @@ func (rw *loggingResponseWriter) WriteHeader(code int) {
 	rw.ResponseWriter.WriteHeader(code)
 }
 
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int, logger waLog.Logger) {
-	// Handler for sending messages
-	http.HandleFunc("/api/send", logRequest(func(w http.ResponseWriter, r *http.Request) {
-		// Only allow POST requests
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-
-		// Parse the request body
-		var req SendMessageRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "Invalid request format", http.StatusBadRequest)
-			return
-		}
-
-		// Validate request
-		if req.Recipient == "" {
-			http.Error(w, "Recipient is required", http.StatusBadRequest)
-			return
-		}
-
-		if req.Message == "" && req.MediaPath == "" {
-			http.Error(w, "Message or media path is required", http.StatusBadRequest)
-			return
-		}
-
-		appLogger.Info("Received request to send message", slog.String("message", req.Message), slog.String("mediaPath", req.MediaPath))
-
-		// Send the message
-		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath, logger)
-		appLogger.Info("Message sent", slog.Bool("success", success), slog.String("message", message))
-		// Set response headers
-		w.Header().Set("Content-Type", "application/json")
-
-		// Set appropriate status code
-		if !success {
-			w.WriteHeader(http.StatusInternalServerError)
-		}
-
-		// Send response
-		json.NewEncoder(w).Encode(SendMessageResponse{
-			Success: success,
-			Message: message,
-		})
-	}))
-
-	// Handler for downloading media
-	http.HandleFunc("/api/download", logRequest(func(w http.ResponseWriter, r *http.Request) {
-		// Only allow POST requests
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-
-		// Parse the request body
-		var req DownloadMediaRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "Invalid request format", http.StatusBadRequest)
-			return
-		}
-
-		// Validate request
-		if req.MessageID == "" || req.ChatJID == "" {
-			http.Error(w, "Message ID and Chat JID are required", http.StatusBadRequest)
-			return
-		}
-
-		// Download the media
-		success, mediaType, filename, path, err := downloadMedia(client, messageStore, req.MessageID, req.ChatJID)
-
-		// Set response headers
-		w.Header().Set("Content-Type", "application/json")
-
-		// Handle download result
-		if !success || err != nil {
-			errMsg := "Unknown error"
-			if err != nil {
-				errMsg = err.Error()
-			}
-
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(DownloadMediaResponse{
-				Success: false,
-				Message: fmt.Sprintf("Failed to download media: %s", errMsg),
-			})
-			return
-		}
-
-		// Send successful response
-		json.NewEncoder(w).Encode(DownloadMediaResponse{
-			Success:  true,
-			Message:  fmt.Sprintf("Successfully downloaded %s media", mediaType),
-			Filename: filename,
-			Path:     path,
-		})
-	}))
-
-	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
-	appLogger.Info("Starting REST API server", slog.String("addr", serverAddr))
-
-	// Run server in a goroutine so it doesn't block
-	go func() {
-		if err := http.ListenAndServe(serverAddr, nil); err != nil {
-			appLogger.Error("REST API server error", slog.Any("err", err))
-		}
-	}()
+// Session represents one linked WhatsApp account, keyed by client id.
+type Session struct {
+	id           string
+	dir          string
+	qrPNG        string
+	fresh        bool
+	client       *whatsmeow.Client
+	messageStore *MessageStore
+	logger       waLog.Logger
+	mu           sync.Mutex
+	started      bool
 }
 
-func main() {
-	// Set up logger
-	logger := waLog.Stdout("Client", "INFO", true)
-	logger.Infof("Starting WhatsApp client...")
+func (s *Session) linked() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.client != nil && s.client.Store.ID != nil
+}
 
-	// Create database connection for storing session data
-	dbLog := waLog.Stdout("Database", "INFO", true)
+func (s *Session) connected() bool {
+	return s.client != nil && s.client.IsConnected()
+}
 
-	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
-		logger.Errorf("Failed to create store directory: %v", err)
-		return
+func (s *Session) qrReady() bool {
+	_, err := os.Stat(s.qrPNG)
+	return err == nil
+}
+
+// newSession creates a client backed by this session's own sqlstore and message DB.
+func newSession(id string) (*Session, error) {
+	s := &Session{
+		id:     id,
+		dir:    filepath.Join("store", "sessions", id),
+		logger: waLog.Stdout("Client-"+id, "INFO", true),
+	}
+	s.qrPNG = filepath.Join(s.dir, "qr.png")
+
+	if err := os.MkdirAll(s.dir, 0755); err != nil {
+		return nil, fmt.Errorf("failed to create session directory: %v", err)
 	}
 
-	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	dbLog := waLog.Stdout("Database-"+id, "INFO", true)
+	container, err := sqlstore.New(context.Background(), "sqlite3", "file:"+filepath.Join(s.dir, "whatsapp.db")+"?_foreign_keys=on", dbLog)
 	if err != nil {
-		logger.Errorf("Failed to connect to database: %v", err)
-		return
+		return nil, fmt.Errorf("failed to connect to database: %v", err)
 	}
 
-	// Get device store - This contains session information
 	deviceStore, err := container.GetFirstDevice(context.Background())
 	if err != nil {
 		if err == sql.ErrNoRows {
-			// No device exists, create one
+			s.fresh = true
 			deviceStore = container.NewDevice()
-			logger.Infof("Created new device")
+			s.logger.Infof("Created new device for session %s", id)
 		} else {
-			logger.Errorf("Failed to get device: %v", err)
-			return
+			return nil, fmt.Errorf("failed to get device: %v", err)
 		}
 	}
 
-	// Create client instance
-	client := whatsmeow.NewClient(deviceStore, logger)
-	if client == nil {
-		logger.Errorf("Failed to create WhatsApp client")
-		return
+	s.client = whatsmeow.NewClient(deviceStore, s.logger)
+	if s.client == nil {
+		return nil, fmt.Errorf("failed to create WhatsApp client")
 	}
 
-	// Initialize message store
-	messageStore, err := NewMessageStore()
+	s.messageStore, err = NewMessageStore(s.dir)
 	if err != nil {
-		logger.Errorf("Failed to initialize message store: %v", err)
-		return
+		return nil, fmt.Errorf("failed to initialize message store: %v", err)
 	}
-	defer messageStore.Close()
 
-	// Setup event handling for messages and history sync
-	client.AddEventHandler(func(evt interface{}) {
+	s.client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
-			// Process regular messages
-			handleMessage(client, messageStore, v, logger)
-
+			handleMessage(s.client, s.messageStore, v, s.logger)
 		case *events.HistorySync:
-			// History storage disabled — bulk old message history is not stored,
-			// only real-time messages (handleMessage) are saved.
-			logger.Infof("Ignoring history sync (%d conversations) — history storage disabled", len(v.Data.Conversations))
-
+			s.logger.Infof("Ignoring history sync (%d conversations) — history storage disabled", len(v.Data.Conversations))
 		case *events.Connected:
-			logger.Infof("Connected to WhatsApp")
-
+			s.logger.Infof("Connected to WhatsApp")
 		case *events.LoggedOut:
-			logger.Warnf("Device logged out, please scan QR code to log in again")
+			s.logger.Warnf("Device logged out, please scan QR code to log in again")
 		}
 	})
 
-	// Create channel to track connection success
-	connected := make(chan bool, 1)
+	return s, nil
+}
 
-	// Connect to WhatsApp
-	if client.Store.ID == nil {
-		// No ID stored, this is a new client, need to pair with phone
-		qrChan, _ := client.GetQRChannel(context.Background())
-		err = client.Connect()
-		if err != nil {
-			logger.Errorf("Failed to connect: %v", err)
-			return
-		}
+func (s *Session) start() {
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return
+	}
+	s.started = true
+	s.mu.Unlock()
 
-		// Print QR code for pairing with phone
-		for evt := range qrChan {
-			if evt.Event == "code" {
-				appLogger.Info("Scan this QR code with your WhatsApp app:")
-				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-
-				// Also save a clean PNG copy so it can be scanned from the browser
-				if code, err := qr.Encode(evt.Code, qr.L); err == nil {
-					if err := saveQRPNG(code, "store/qr.png"); err != nil {
-						logger.Errorf("Failed to write QR PNG: %v", err)
-					} else {
-						appLogger.Info("QR code also saved to store/qr.png - open it in your browser and scan it there.")
-					}
-				} else {
-					logger.Errorf("Failed to encode QR: %v", err)
-				}
-			} else if evt.Event == "success" {
-				os.Remove("store/qr.png")
-				connected <- true
-				break
-			}
-		}
-
-		// Wait for connection
-		select {
-		case <-connected:
-			appLogger.Info("Successfully connected and authenticated!")
-		case <-time.After(5 * time.Minute):
-			logger.Errorf("Timeout waiting for QR code scan")
-			return
-		}
-	} else {
-		// Already logged in, just connect
-		err = client.Connect()
-		if err != nil {
-			logger.Errorf("Failed to connect: %v", err)
-			return
-		}
-		connected <- true
+	// GetQRChannel must be called BEFORE Connect so it can listen for events.
+	var qrChan <-chan whatsmeow.QRChannelItem
+	if s.client.Store.ID == nil {
+		qrChan, _ = s.client.GetQRChannel(context.Background())
 	}
 
-	// Wait a moment for connection to stabilize
-	time.Sleep(2 * time.Second)
-
-	if !client.IsConnected() {
-		logger.Errorf("Failed to establish stable connection")
+	if err := s.client.Connect(); err != nil {
+		s.logger.Errorf("Failed to connect: %v", err)
 		return
 	}
 
-	appLogger.Info("Connected to WhatsApp! Type 'help' for commands.")
+	if qrChan != nil {
+		// No ID stored — this is a new session, needs to pair with a phone.
+		go s.qrLoop(qrChan)
+	}
+}
 
-	// Start REST API server
-	startRESTServer(client, messageStore, 8080, logger)
+func (s *Session) qrLoop(qrChan <-chan whatsmeow.QRChannelItem) {
+	for evt := range qrChan {
+		switch evt.Event {
+		case "code":
+			appLogger.Info("QR code ready", slog.String("session", s.id))
+			qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+			if code, err := qr.Encode(evt.Code, qr.L); err == nil {
+				if err := saveQRPNG(code, s.qrPNG); err != nil {
+					s.logger.Errorf("Failed to write QR PNG: %v", err)
+				} else {
+					appLogger.Info("QR code saved", slog.String("session", s.id), slog.String("path", s.qrPNG))
+				}
+			} else {
+				s.logger.Errorf("Failed to encode QR: %v", err)
+			}
+		case "success":
+			os.Remove(s.qrPNG)
+			appLogger.Info("Session linked", slog.String("session", s.id))
+			return
+		}
+	}
+}
+
+// close disconnects and logs out the session. Used when unlinking.
+func (s *Session) close() {
+	if s.client == nil {
+		return
+	}
+	if s.client.Store.ID != nil && s.connected() {
+		if err := s.client.Logout(context.Background()); err != nil {
+			s.logger.Warnf("Logout failed: %v", err)
+		}
+	}
+	s.client.Disconnect()
+	if s.messageStore != nil {
+		s.messageStore.Close()
+	}
+}
+
+// Manager owns all live sessions, keyed by client id.
+type Manager struct {
+	mu       sync.Mutex
+	sessions map[string]*Session
+}
+
+func newManager() *Manager {
+	return &Manager{sessions: make(map[string]*Session)}
+}
+
+func (m *Manager) get(id string) *Session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sessions[id]
+}
+
+func (m *Manager) ensure(id string) (*Session, error) {
+	m.mu.Lock()
+	s, ok := m.sessions[id]
+	if !ok {
+		ns, err := newSession(id)
+		if err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		s = ns
+		m.sessions[id] = s
+	}
+	m.mu.Unlock()
+	if !ok {
+		s.start()
+	}
+	return s, nil
+}
+
+// link ensures a session exists and starts its QR pairing, then waits briefly
+// for either a successful scan (linked) or a ready QR frame.
+func (m *Manager) link(id string) (linked, qrReady bool, err error) {
+	s, err := m.ensure(id)
+	if err != nil {
+		return false, false, err
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if s.linked() {
+			return true, false, nil
+		}
+		if s.qrReady() {
+			return false, true, nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return false, false, nil
+}
+
+func (m *Manager) status(id string) (linked, connected bool) {
+	s := m.get(id)
+	if s == nil {
+		return false, false
+	}
+	return s.linked(), s.connected()
+}
+
+func (m *Manager) unlink(id string) error {
+	s := m.get(id)
+	if s == nil {
+		return nil
+	}
+	s.logger.Infof("Unlinking session %s", id)
+	s.close()
+	if err := os.RemoveAll(s.dir); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	delete(m.sessions, id)
+	m.mu.Unlock()
+	appLogger.Info("Session unlinked", slog.String("session", id))
+	return nil
+}
+
+// scanExisting restores previously linked sessions from disk and migrates the
+// legacy single-session store (store/whatsapp.db) into client session 1.
+func (m *Manager) scanExisting() {
+	if _, err := os.Stat("store/whatsapp.db"); err == nil {
+		legacyDir := filepath.Join("store", "sessions", "1")
+		if err := os.MkdirAll(legacyDir, 0755); err == nil {
+			os.Rename("store/whatsapp.db", filepath.Join(legacyDir, "whatsapp.db"))
+			if _, err := os.Stat("store/messages.db"); err == nil {
+				os.Rename("store/messages.db", filepath.Join(legacyDir, "messages.db"))
+			}
+			os.Remove("store/qr.png")
+			appLogger.Info("Migrated legacy single-session store into session 1")
+		}
+	}
+
+	entries, err := os.ReadDir(filepath.Join("store", "sessions"))
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		id := e.Name()
+		dbPath := filepath.Join("store", "sessions", id, "whatsapp.db")
+		if _, err := os.Stat(dbPath); err != nil {
+			continue
+		}
+		s, err := newSession(id)
+		if err != nil {
+			appLogger.Error("Failed to restore session", slog.String("session", id), slog.Any("err", err))
+			continue
+		}
+		if s.fresh {
+			// Never paired — drop the stale directory.
+			s.close()
+			os.RemoveAll(filepath.Join("store", "sessions", id))
+			continue
+		}
+		m.sessions[id] = s
+		s.start()
+		appLogger.Info("Restored session", slog.String("session", id))
+	}
+}
+
+func (m *Manager) shutdown() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, s := range m.sessions {
+		appLogger.Info("Disconnecting session", slog.String("session", id))
+		s.client.Disconnect()
+		if s.messageStore != nil {
+			s.messageStore.Close()
+		}
+	}
+}
+
+// Start a REST API server to expose the multi-session WhatsApp client functionality.
+// Routes are namespaced per session: /api/sessions/{id}/link|qr|status|unlink|send|download
+func startRESTServer(m *Manager, port int) {
+	serve := func(path string, h http.HandlerFunc) {
+		http.Handle(path, logRequest(h))
+	}
+	sendResponse := func(w http.ResponseWriter, status int, obj interface{}) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		json.NewEncoder(w).Encode(obj)
+	}
+
+	serve("/api/sessions/", func(w http.ResponseWriter, r *http.Request) {
+		rel := strings.TrimPrefix(r.URL.Path, "/api/sessions/")
+		parts := strings.SplitN(rel, "/", 2)
+		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+			http.Error(w, "Not found", http.StatusNotFound)
+			return
+		}
+		id := parts[0]
+
+		switch parts[1] {
+		case "link":
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			linked, qrReady, err := m.link(id)
+			if err != nil {
+				sendResponse(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+				return
+			}
+			sendResponse(w, http.StatusOK, map[string]bool{"linked": linked, "qr_ready": qrReady})
+
+		case "status":
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			linked, connected := m.status(id)
+			sendResponse(w, http.StatusOK, map[string]bool{"linked": linked, "connected": connected})
+
+		case "qr":
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			s := m.get(id)
+			if s == nil || !s.qrReady() {
+				http.Error(w, "QR not ready", http.StatusNotFound)
+				return
+			}
+			data, err := os.ReadFile(s.qrPNG)
+			if err != nil {
+				http.Error(w, "QR not ready", http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			w.Write(data)
+
+		case "unlink":
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if err := m.unlink(id); err != nil {
+				sendResponse(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+				return
+			}
+			sendResponse(w, http.StatusOK, map[string]bool{"unlinked": true})
+
+		case "send":
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			s := m.get(id)
+			if s == nil {
+				http.Error(w, "Session not found", http.StatusNotFound)
+				return
+			}
+			var req SendMessageRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "Invalid request format", http.StatusBadRequest)
+				return
+			}
+			if req.Recipient == "" {
+				http.Error(w, "Recipient is required", http.StatusBadRequest)
+				return
+			}
+			if req.Message == "" && req.MediaPath == "" {
+				http.Error(w, "Message or media path is required", http.StatusBadRequest)
+				return
+			}
+			success, message := sendWhatsAppMessage(s.client, s.messageStore, req.Recipient, req.Message, req.MediaPath, s.logger)
+			status := http.StatusOK
+			if !success {
+				status = http.StatusInternalServerError
+			}
+			sendResponse(w, status, SendMessageResponse{Success: success, Message: message})
+
+		case "download":
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			s := m.get(id)
+			if s == nil {
+				http.Error(w, "Session not found", http.StatusNotFound)
+				return
+			}
+			var req DownloadMediaRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "Invalid request format", http.StatusBadRequest)
+				return
+			}
+			if req.MessageID == "" || req.ChatJID == "" {
+				http.Error(w, "Message ID and Chat JID are required", http.StatusBadRequest)
+				return
+			}
+			success, mediaType, filename, path, err := downloadMedia(s.client, s.messageStore, req.MessageID, req.ChatJID, s.dir)
+			if !success || err != nil {
+				errMsg := "Unknown error"
+				if err != nil {
+					errMsg = err.Error()
+				}
+				sendResponse(w, http.StatusInternalServerError, DownloadMediaResponse{Success: false, Message: fmt.Sprintf("Failed to download media: %s", errMsg)})
+				return
+			}
+			sendResponse(w, http.StatusOK, DownloadMediaResponse{Success: true, Message: fmt.Sprintf("Successfully downloaded %s media", mediaType), Filename: filename, Path: path})
+
+		default:
+			http.Error(w, "Not found", http.StatusNotFound)
+		}
+	})
+
+	serverAddr := fmt.Sprintf(":%d", port)
+	appLogger.Info("Starting REST API server", slog.String("addr", serverAddr))
+	if err := http.ListenAndServe(serverAddr, nil); err != nil {
+		appLogger.Error("REST API server error", slog.Any("err", err))
+	}
+}
+
+func main() {
+	appLogger.Info("Starting WhatsApp bridge...")
+
+	if err := os.MkdirAll("store", 0755); err != nil {
+		appLogger.Error("Failed to create store directory", slog.Any("err", err))
+		return
+	}
+
+	manager := newManager()
+	manager.scanExisting()
+
+	// Start REST API server (blocks; serves all sessions)
+	startRESTServer(manager, 8080)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
 	signal.Notify(exitChan, syscall.SIGINT, syscall.SIGTERM)
 
-	appLogger.Info("REST server is running. Press Ctrl+C to disconnect and exit.")
+	appLogger.Info("REST server is running. Send SIGTERM to stop.")
 
 	// Wait for termination signal
 	<-exitChan
 
-	appLogger.Info("Disconnecting...")
-	// Disconnect client
-	client.Disconnect()
+	appLogger.Info("Shutting down...")
+	manager.shutdown()
 }
 
 // GetChatName determines the appropriate name for a chat based on JID and other info

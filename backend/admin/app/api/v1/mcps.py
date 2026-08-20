@@ -1,11 +1,8 @@
 import time
-import os
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-
-import httpx
 
 from app.core.database import get_db
 from app.models.user import User
@@ -16,12 +13,6 @@ from app.services import mcp_runtime
 from app.services import provider_config
 
 router = APIRouter(prefix="/mcps", tags=["Model Context Protocol Servers"])
-
-# Bridge container that owns the WhatsApp session (see docker-compose.yml).
-WHATSAPP_BRIDGE_CONTAINER = "mrktplc_whatsapp_bridge"
-# Session DB written by the bridge; deleting it forces a fresh QR pairing.
-WHATSAPP_SESSION_DB = "/mcp-servers/whatsapp-mcp/whatsapp-bridge/store/whatsapp.db"
-DOCKER_SOCKET = "/var/run/docker.sock"
 
 @router.get("", response_model=List[MCPResponse])
 async def list_mcp_servers(
@@ -188,64 +179,5 @@ async def discover_mcp_capabilities(
         await db.commit()
 
     return {"status": "discovered", "transport_type": server.transport_type, "capabilities": caps}
-
-
-def _is_whatsapp_bridge(mcp: MCPServer) -> bool:
-    return "whatsapp-mcp" in (mcp.server_url_or_cmd or "")
-
-
-async def _restart_container(container: str) -> None:
-    """Restart a docker container over the unix socket (Docker Engine API)."""
-    if not os.path.exists(DOCKER_SOCKET):
-        raise RuntimeError(
-            "Docker socket not available; mount it into this container "
-            "(add '/var/run/docker.sock:/var/run/docker.sock') to restart the bridge"
-        )
-    transport = httpx.AsyncHTTPTransport(uds=DOCKER_SOCKET)
-    async with httpx.AsyncClient(transport=transport, timeout=60.0) as client:
-        resp = await client.post(f"http://localhost/containers/{container}/restart")
-        if resp.status_code not in (204, 200):
-            raise RuntimeError(
-                f"Docker restart failed for {container}: HTTP {resp.status_code} - {resp.text}"
-            )
-
-
-@router.post("/{mcp_id}/unlink-device")
-async def unlink_whatsapp_device(
-    mcp_id: int,
-    db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    """Unlink the WhatsApp device (option 3): delete the bridge session DB so
-    the next start shows a fresh QR, then restart the bridge container."""
-    result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
-    mcp = result.scalar_one_or_none()
-    if not mcp:
-        raise HTTPException(status_code=404, detail="MCP server not found")
-    if not _is_whatsapp_bridge(mcp):
-        raise HTTPException(status_code=400, detail="This MCP server is not a WhatsApp bridge")
-
-    session_removed = False
-    if os.path.exists(WHATSAPP_SESSION_DB):
-        try:
-            os.remove(WHATSAPP_SESSION_DB)
-            session_removed = True
-        except OSError as e:  # pragma: no cover
-            raise HTTPException(status_code=500, detail=f"Failed to remove session DB: {e}")
-
-    try:
-        await _restart_container(WHATSAPP_BRIDGE_CONTAINER)
-    except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-    return {
-        "status": "unlinked",
-        "mcp_id": mcp_id,
-        "session_db_removed": session_removed,
-        "message": (
-            "WhatsApp device unlinked. The bridge has restarted — a fresh QR code is "
-            "showing now (docker logs -f mrktplc_whatsapp_bridge). Scan it to reconnect."
-        ),
-    }
 
 

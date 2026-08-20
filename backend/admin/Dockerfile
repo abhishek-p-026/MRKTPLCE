@@ -2,6 +2,12 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 # Install uv for fast Python package installation
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
@@ -28,6 +34,9 @@ WORKDIR /app/backend/admin
 EXPOSE 8000
 
 ENV PYTHONUNBUFFERED=1
-ENV DATABASE_URL="sqlite+aiosqlite:///./agent_admin.db"
+# Defaults match docker-compose; compose overrides these at runtime. Absolute
+# paths so they resolve regardless of WORKDIR.
+ENV DATABASE_URL="sqlite+aiosqlite:////app/backend/agent_admin.db"
+ENV DATABASE_URL_CLIENT="sqlite+aiosqlite:////app/backend/agent_client.db"
 
 CMD ["uv", "run", "python", "run.py"]

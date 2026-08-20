@@ -25,8 +25,9 @@ _TASKS_LOCK = asyncio.Lock()
 
 
 class ChatTask:
-    def __init__(self, task_id: str):
+    def __init__(self, task_id: str, owner_id: int | None = None):
         self.task_id = task_id
+        self.owner_id = owner_id
         self.status = "queued"  # queued | running | done | error
         self.reply: str | None = None
         self.tool_calls: list[dict[str, Any]] | None = None
@@ -56,15 +57,16 @@ def _cleanup(now: float) -> None:
         _TASKS.pop(tid, None)
 
 
-async def submit(run: Callable[[], Awaitable[dict[str, Any]]]) -> ChatTask:
+async def submit(run: Callable[[], Awaitable[dict[str, Any]]], owner_id: int | None = None) -> ChatTask:
     """Register a background task. ``run`` is a callable returning the coroutine
-    that performs the actual chat work (with its own DB session)."""
+    that performs the actual chat work (with its own DB session).
+    ``owner_id`` is the client_credential_id that owns this task."""
     _cleanup(time.time())
-    task = ChatTask(uuid.uuid4().hex)
+    task = ChatTask(uuid.uuid4().hex, owner_id=owner_id)
     async with _TASKS_LOCK:
         _TASKS[task.task_id] = task
     asyncio.create_task(_execute(task, run()))
-    logger.info("chat task %s queued", task.task_id)
+    logger.info("chat task %s queued (owner=%s)", task.task_id, owner_id)
     return task
 
 
@@ -87,6 +89,11 @@ async def _execute(task: ChatTask, coro: Awaitable[dict[str, Any]]) -> None:
         task.updated_at = time.time()
 
 
-def get(task_id: str) -> ChatTask | None:
+def get(task_id: str, owner_id: int | None = None) -> ChatTask | None:
+    """Retrieve a task. If ``owner_id`` is provided, only returns the task if
+    it belongs to that client (multi-tenant isolation)."""
     _cleanup(time.time())
-    return _TASKS.get(task_id)
+    task = _TASKS.get(task_id)
+    if task and owner_id is not None and task.owner_id != owner_id:
+        return None
+    return task

@@ -1,5 +1,5 @@
 <script>
-  import { onMount } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
   import {
     Key,
     Cpu,
@@ -64,6 +64,14 @@
   let provStatus = null; // { connected, environment, realm_id, token_expires_at, ... }
   let provConnecting = false;
   let provMsg = '';
+  // WhatsApp QR linking state (per-client bridge sessions).
+  let waQrUrl = '';
+  let waQrSrc = '';
+  let waLinking = false;
+  let waLinked = false;
+  let waMsg = '';
+  let waPoll = null;
+  $: isWhatsapp = !!(selectedItem && ((selectedItem.provider || '') + ' ' + (selectedItem.name || '')).toLowerCase().includes('whatsapp'));
   let provDiscoveredTools = []; // [{name, description, input_schema}]
   let selectedProvTool = '';
   let provEnvironment = '';
@@ -295,6 +303,7 @@
     if (e.data && e.data.status === 'connected' && needsProviderConnect) {
       provMsg = 'Connected';
       provFetchStatus();
+      fetchAllClientData();
     }
   }
 
@@ -389,6 +398,12 @@
     provEnvironment = '';
     mcpDiscoveredTools = [];
     selectedMcpTool = '';
+    stopWaPoll();
+    clearWaQr();
+    waQrUrl = '';
+    waLinking = false;
+    waLinked = false;
+    waMsg = '';
 
     if (type === 'service') {
       payloadInput = JSON.stringify({ action: "query", params: { limit: 10 } }, null, 2);
@@ -548,6 +563,12 @@
   // name, or null when no curated example exists. Used to show the user exactly
   // what to send in the playground.
   function examplePayloadForTool(name) {
+    if (isWhatsapp) {
+      const tool = provDiscoveredTools.find(t => t.name === name)
+        || provConfig?.tools?.find(t => t.name === name);
+      if (!tool) return null;
+      return { tool_name: name, params: waExampleForTool(tool) };
+    }
     if (TOOL_EXAMPLES[name] === undefined) return null;
     return { tool_name: name, params: TOOL_EXAMPLES[name] };
   }
@@ -663,6 +684,7 @@
       } else if (data.connected) {
         provMsg = 'Connected';
         await provFetchStatus();
+        await fetchAllClientData();
       }
     } catch (err) {
       provMsg = err.message;
@@ -696,6 +718,7 @@
       provStatus = null;
       provDiscoveredTools = [];
       provMsg = 'Disconnected';
+      await fetchAllClientData();
     } catch (err) { provMsg = err.message; }
   }
 
@@ -730,9 +753,60 @@
     } catch (err) { /* ignore */ }
   }
 
+  // --- WhatsApp tool payload/notes helpers (names overlap gmail's, so these
+  // are schema-driven rather than name-keyed) ---
+  const WA_HINTS = {
+    recipient: '919876543210',
+    message: 'Hello from MRKTPLC',
+    query: 'ravi',
+    chat_jid: '91XXXXXXXXXX@s.whatsapp.net',
+    jid: '91XXXXXXXXXX@s.whatsapp.net',
+    message_id: '3EB0FILLFROMlist_messages',
+    media_path: '/tmp/file.pdf',
+    sender_phone_number: '',
+    limit: 20,
+    page: 0,
+    after: '',
+    before: '',
+  };
+
+  function waExampleForTool(tool) {
+    const out = {};
+    const props = tool?.input_schema?.properties || {};
+    const required = tool?.input_schema?.required || [];
+    for (const k of required) {
+      out[k] = WA_HINTS[k] !== undefined ? WA_HINTS[k] : '';
+    }
+    for (const [k, v] of Object.entries(props)) {
+      if (out[k] === undefined && v && v.default !== undefined) out[k] = v.default;
+    }
+    return out;
+  }
+
+  const WA_TOOL_NOTES = {
+    send_message: "recipient = full international digits (e.g. 919876543210, no + or spaces). WhatsApp number must exist.",
+    send_file: "media_path is a path inside the bridge container (mounted from mcp-servers/...). Use a file the server can read, e.g. /tmp/sample.pdf.",
+    send_audio_message: "media_path must point to an Ogg Opus (.ogg) file. Audio is sent as a voice note.",
+    download_media: "message_id + chat_jid aane ke liye pehle list_messages chalao, response se ID/JID copy karke yahan daalo.",
+    list_messages: "limit: kitne messages chahiye. Optional query/chat_jid filter se narrow karo.",
+    get_message_context: "message_id + chat_jid chahiye — pehle list_messages se lo.",
+    search_contacts: "query: contact ka naam ya phone number.",
+    get_chat: "chat_jid = '91XXXXXXXXXX@s.whatsapp.net' ya group id.",
+    get_direct_chat_by_contact: "sender_phone_number full digits me do.",
+    get_contact_chats: "jid + limit.",
+    get_last_interaction: "jid ke liye last activity timestamp.",
+    list_chats: "All chats with last message times — no required params.",
+  };
+
   function syncProvPayload() {
     const tool = provDiscoveredTools.find(t => t.name === selectedProvTool)
       || provConfig?.tools?.find(t => t.name === selectedProvTool);
+    // WhatsApp tools share names with gmail (send_message, list_messages) but
+    // have different schemas — build their payload from the tool schema.
+    if (isWhatsapp && tool) {
+      payloadInput = JSON.stringify({ tool_name: selectedProvTool, params: waExampleForTool(tool) }, null, 2);
+      return;
+    }
     // Prefer the curated example when we have one.
     if (TOOL_EXAMPLES[selectedProvTool] !== undefined) {
       payloadInput = JSON.stringify({ tool_name: selectedProvTool, params: TOOL_EXAMPLES[selectedProvTool] }, null, 2);
@@ -745,6 +819,117 @@
     }
     payloadInput = JSON.stringify({ tool_name: selectedProvTool, params: defaults }, null, 2);
   }
+
+  // --- WhatsApp bridge QR linking (per-client) ---
+  function stopWaPoll() {
+    if (waPoll) { clearInterval(waPoll); waPoll = null; }
+  }
+
+  function clearWaQr() {
+    if (waQrSrc) { URL.revokeObjectURL(waQrSrc); waQrSrc = ''; }
+  }
+
+  // The /qr endpoint is client-key protected, so a plain <img> can't load it —
+  // fetch it with the header and display the blob via an object URL.
+  async function refreshWaQr() {
+    if (!selectedItem) return;
+    try {
+      const res = await fetch(`/api/v1/client/mcps/${selectedItem.id}/whatsapp/qr`, {
+        headers: { 'X-Client-Key': clientKey }
+      });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      if (waQrSrc) URL.revokeObjectURL(waQrSrc);
+      waQrSrc = URL.createObjectURL(blob);
+    } catch (_) { /* keep the previous QR if one refresh fails */ }
+  }
+
+  async function waLink() {
+    if (!selectedItem) return;
+    stopWaPoll();
+    waLinking = true;
+    waQrUrl = '';
+    clearWaQr();
+    waLinked = false;
+    waMsg = '';
+    try {
+      const res = await fetch(`/api/v1/client/mcps/${selectedItem.id}/whatsapp/link`, {
+        method: 'POST',
+        headers: { 'X-Client-Key': clientKey }
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Link failed');
+      if (data.linked) {
+        waLinked = true;
+        waMsg = 'Linked ✓ — WhatsApp connected.';
+        provFetchStatus(selectedItem.id);
+        fetchAllClientData();
+        return;
+      }
+      if (data.qr_ready) {
+        waQrUrl = `/api/v1/client/mcps/${selectedItem.id}/whatsapp/qr?t=${Date.now()}`;
+        await refreshWaQr();
+      }
+      // Poll: refresh the QR image (whatsmeow rotates the code) and watch for a
+      // successful scan. Cap at ~3 min so a forgotten tab doesn't poll forever.
+      let ticks = 0;
+      const MAX_TICKS = 60;
+      waPoll = setInterval(async () => {
+        ticks += 1;
+        try {
+          const st = await fetch(`/api/v1/client/mcps/${selectedItem.id}/whatsapp/status`, {
+            headers: { 'X-Client-Key': clientKey }
+          });
+          const sj = await st.json();
+          if (sj.linked) {
+            stopWaPoll();
+            waLinked = true;
+            clearWaQr();
+            waMsg = 'Linked ✓ — WhatsApp connected.';
+            provFetchStatus(selectedItem.id);
+            fetchAllClientData();
+            return;
+          }
+        } catch (_) { /* keep polling */ }
+        if (ticks >= MAX_TICKS) { stopWaPoll(); return; }
+        if (waQrUrl) {
+          waQrUrl = `/api/v1/client/mcps/${selectedItem.id}/whatsapp/qr?t=${Date.now()}`;
+          await refreshWaQr();
+        }
+      }, 3000);
+    } catch (err) {
+      waMsg = err.message;
+    } finally {
+      waLinking = false;
+    }
+  }
+
+  async function waUnlink() {
+    if (!selectedItem) return;
+    stopWaPoll();
+    clearWaQr();
+    try {
+      const res = await fetch(`/api/v1/client/mcps/${selectedItem.id}/whatsapp/unlink`, {
+        method: 'POST',
+        headers: { 'X-Client-Key': clientKey }
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d.detail || 'Unlink failed');
+      }
+      waLinked = false;
+      waQrUrl = '';
+      waMsg = 'WhatsApp unlinked.';
+      provStatus = null;
+      provDiscoveredTools = [];
+      provFetchStatus(selectedItem.id);
+      fetchAllClientData();
+    } catch (err) {
+      waMsg = err.message;
+    }
+  }
+
+  onDestroy(() => { stopWaPoll(); clearWaQr(); });
 </script>
 
 {#if !clientKey}
@@ -790,9 +975,9 @@
   </div>
 {:else}
   <!-- Main Client Portal Layout -->
-  <div class="min-h-screen flex bg-[#070A0F] text-slate-100">
+  <div class="h-screen overflow-hidden flex bg-[#070A0F] text-slate-100">
     <!-- Sidebar Navigation -->
-    <aside class="w-64 border-r border-slate-800/80 bg-slate-950/70 backdrop-blur-xl p-5 flex flex-col justify-between shrink-0">
+    <aside class="w-64 border-r border-slate-800/80 bg-slate-950/70 backdrop-blur-xl p-5 flex flex-col justify-between shrink-0 h-full">
       <div class="space-y-8">
         <!-- Logo -->
         <div class="flex items-center gap-3 px-2">
@@ -854,9 +1039,9 @@
     </aside>
 
     <!-- Main Content Area -->
-    <div class="flex-1 flex flex-col min-w-0">
+    <div class="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
       <!-- Top Bar -->
-      <header class="h-16 border-b border-slate-800/80 bg-slate-950/40 backdrop-blur-md px-8 flex items-center justify-end sticky top-0 z-30">
+      <header class="h-16 border-b border-slate-800/80 bg-slate-950/40 backdrop-blur-md px-8 flex items-center justify-end shrink-0 z-30">
         <!-- Gateway Connected pill with hover dropdown -->
         <div class="relative group">
           <button class="flex items-center gap-2 px-3.5 py-1.5 bg-emerald-500/10 border border-emerald-500/30 rounded-full text-xs font-semibold text-emerald-400 hover:bg-emerald-500/20 transition-all cursor-pointer">
@@ -905,13 +1090,13 @@
       </header>
 
       <!-- View Content -->
-      <main class="flex-1 p-8 max-w-7xl w-full mx-auto overflow-y-auto space-y-6">
+      <main class="flex-1 w-full min-h-0 {activeTab === 'chat' ? 'flex flex-col overflow-hidden p-4 md:p-6' : 'p-8 max-w-7xl mx-auto overflow-y-auto space-y-6'}">
 
         <!-- Tab: Ask AI -->
         {#if activeTab === 'chat'}
           {#if chatMessages.length === 0}
             <!-- Initial Centered Query View -->
-            <div class="flex flex-col items-center justify-center min-h-[calc(100vh-9rem)] max-w-2xl mx-auto text-center px-4">
+            <div class="flex-1 flex flex-col items-center justify-center max-w-3xl mx-auto text-center px-4 w-full my-auto">
               <div class="w-12 h-12 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center text-white shadow-xl shadow-blue-500/20 mb-4">
                 <Bot class="w-6 h-6" />
               </div>
@@ -941,9 +1126,9 @@
             </div>
           {:else}
             <!-- Active Thread View with Bottom Input -->
-            <div class="flex flex-col h-[calc(100vh-6.5rem)] max-w-3xl mx-auto w-full">
+            <div class="flex-1 flex flex-col min-h-0 max-w-4xl mx-auto w-full h-full">
               <!-- Messages -->
-              <div class="flex-1 overflow-y-auto px-2 py-4 space-y-5" bind:this={chatScrollEl}>
+              <div class="flex-1 min-h-0 overflow-y-auto px-2 py-4 space-y-5" bind:this={chatScrollEl}>
                 {#each chatMessages as msg}
                   <div class="flex {msg.role === 'user' ? 'justify-end' : 'justify-start'}">
                     <div class="max-w-[82%] rounded-2xl px-4 py-3 text-sm shadow-md {msg.role === 'user' ? 'bg-blue-600 text-white rounded-br-xs' : 'bg-slate-900/90 text-slate-200 rounded-bl-xs'}">
@@ -1033,9 +1218,13 @@
                       <span class="px-2.5 py-1 text-xs font-medium text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-md">
                         disconnected
                       </span>
+                    {:else if mcp.requires_credentials && mcp.provider_connected === false}
+                      <span class="px-2.5 py-1 text-xs font-medium text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded-md">
+                        needs auth
+                      </span>
                     {:else}
                       <span class="px-2.5 py-1 text-xs font-medium text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 rounded-md">
-                        {mcp.status}
+                        connected
                       </span>
                     {/if}
                   </div>
@@ -1048,26 +1237,39 @@
                       {#if mcp.enabled === false}
                         <button 
                           on:click={() => toggleMcp(mcp, 'connect')}
-                          class="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-700 hover:bg-slate-600 text-white text-xs font-semibold rounded-xl transition-all"
+                          class="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-xl transition-all cursor-pointer"
                         >
-                          <Zap class="w-3.5 h-3.5" /> Reconnect
+                          <Zap class="w-3.5 h-3.5" /> Connect
                         </button>
                         <button 
                           on:click={() => openPlayground(mcp, 'mcp')}
-                          class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold rounded-xl transition-all"
+                          class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold rounded-xl transition-all cursor-pointer"
                         >
                           <Play class="w-3.5 h-3.5" /> Call MCP Tool
+                        </button>
+                      {:else if mcp.requires_credentials && mcp.provider_connected === false}
+                        <button 
+                          on:click={() => openPlayground(mcp, 'mcp')}
+                          class="inline-flex items-center gap-1.5 px-3 py-2 bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold rounded-xl transition-all cursor-pointer"
+                        >
+                          <Zap class="w-3.5 h-3.5" /> Connect Account
+                        </button>
+                        <button 
+                          on:click={() => toggleMcp(mcp, 'disconnect')}
+                          class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-rose-600/80 hover:bg-rose-600 text-white text-xs font-semibold rounded-xl transition-all cursor-pointer"
+                        >
+                          Disconnect
                         </button>
                       {:else}
                         <button 
                           on:click={() => toggleMcp(mcp, 'disconnect')}
-                          class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-rose-600/80 hover:bg-rose-600 text-white text-xs font-semibold rounded-xl transition-all"
+                          class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-rose-600/80 hover:bg-rose-600 text-white text-xs font-semibold rounded-xl transition-all cursor-pointer"
                         >
                           <Zap class="w-3.5 h-3.5" /> Disconnect
                         </button>
                         <button 
                           on:click={() => openPlayground(mcp, 'mcp')}
-                          class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold rounded-xl transition-all"
+                          class="inline-flex items-center gap-1.5 px-3.5 py-2 bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold rounded-xl transition-all cursor-pointer"
                         >
                           <Play class="w-3.5 h-3.5" /> Call MCP Tool
                         </button>
@@ -1147,34 +1349,67 @@
                     </div>
 
                     {#if !provStatus?.connected}
-                      {#if provConfig}
-                        {#each provConfig.credentials_fields as cf}
-                          <input
-                            type={cf.type === 'password' ? 'password' : 'text'}
-                            bind:value={provCredentials[cf.name]}
-                            placeholder={cf.label || cf.name}
-                            class="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-emerald-500" />
-                        {/each}
-                        {#if provConfig.environments && provConfig.environments.length > 1}
-                          <label class="block text-[10px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Environment</label>
-                          <select bind:value={provEnvironment}
-                            class="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500">
-                            {#each provConfig.environments as env}
-                              <option value={env.name}>{env.name}</option>
-                            {/each}
-                          </select>
+                      {#if isWhatsapp}
+                        <div class="space-y-3">
+                          <p class="text-[11px] text-slate-400 leading-relaxed">
+                            Link your own WhatsApp number: scan the QR with your phone
+                            (WhatsApp → Settings → Linked devices → Link a device).
+                          </p>
+                          {#if !waQrUrl && !waLinked}
+                            <button on:click={waLink} disabled={waLinking}
+                              class="w-full py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg disabled:opacity-50">
+                              {waLinking ? 'Starting...' : 'Start Linking WhatsApp'}
+                            </button>
+                          {:else if waQrSrc}
+                            <div class="flex flex-col items-center gap-2">
+                              <img src={waQrSrc} alt="WhatsApp QR" class="w-44 h-44 bg-white rounded-lg p-2" />
+                              <p class="text-[10px] text-slate-500">QR refreshes every ~30s. Waiting for scan…</p>
+                            </div>
+                          {/if}
+                          {#if waMsg}<div class="text-[11px] text-slate-400">{waMsg}</div>{/if}
+                        </div>
+                      {:else}
+                        {#if provConfig}
+                          {#each provConfig.credentials_fields as cf}
+                            {#if cf.type === 'textarea'}
+                              <textarea
+                                bind:value={provCredentials[cf.name]}
+                                placeholder={cf.label || cf.name}
+                                rows="5"
+                                class="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-[11px] text-white font-mono focus:outline-none focus:border-emerald-500"></textarea>
+                            {:else}
+                              <input
+                                type={cf.type === 'password' ? 'password' : 'text'}
+                                bind:value={provCredentials[cf.name]}
+                                placeholder={cf.label || cf.name}
+                                class="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-emerald-500" />
+                            {/if}
+                          {/each}
+                          {#if provConfig.environments && provConfig.environments.length > 1}
+                            <label class="block text-[10px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Environment</label>
+                            <select bind:value={provEnvironment}
+                              class="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500">
+                              {#each provConfig.environments as env}
+                                <option value={env.name}>{env.name}</option>
+                              {/each}
+                            </select>
+                          {/if}
                         {/if}
+                        <button on:click={provConnect} disabled={provConnecting || !provConfig}
+                          class="w-full py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg disabled:opacity-50">
+                          {provConnecting ? 'Starting...' : `Connect${provConfig?.name ? ' to ' + provConfig.name : ''}`}
+                        </button>
                       {/if}
-                      <button on:click={provConnect} disabled={provConnecting || !provConfig}
-                        class="w-full py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg disabled:opacity-50">
-                        {provConnecting ? 'Starting...' : `Connect${provConfig?.name ? ' to ' + provConfig.name : ''}`}
-                      </button>
                     {:else}
                       <div class="flex gap-2">
                         {#if requiresRedirect}
                           <button on:click={provRefresh} class="flex-1 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg">Refresh Token</button>
                         {/if}
-                        <button on:click={provDisconnect} class="flex-1 py-1.5 bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white text-xs font-semibold rounded-lg">Disconnect</button>
+                        {#if isWhatsapp}
+                          <button on:click={waUnlink} class="flex-1 py-1.5 bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white text-xs font-semibold rounded-lg">Unlink WhatsApp</button>
+                        {:else}
+                          <button on:click={provDisconnect} class="flex-1 py-1.5 bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white text-xs font-semibold rounded-lg">Disconnect</button>
+                        {/if}
                       </div>
                     {/if}
 
@@ -1190,9 +1425,9 @@
                           {/each}
                         </select>
                         <p class="mt-1 text-[10px] text-slate-500">{provDiscoveredTools.find(t => t.name === selectedProvTool)?.description}</p>
-                        {#if TOOL_NOTES[selectedProvTool]}
+                        {#if (isWhatsapp ? WA_TOOL_NOTES[selectedProvTool] : TOOL_NOTES[selectedProvTool])}
                           <div class="mt-2 text-[10px] text-amber-300 bg-amber-500/5 border border-amber-500/20 rounded-lg p-2 leading-relaxed">
-                            <span class="font-semibold text-amber-400">How to use: </span>{TOOL_NOTES[selectedProvTool]}
+                            <span class="font-semibold text-amber-400">How to use: </span>{isWhatsapp ? WA_TOOL_NOTES[selectedProvTool] : TOOL_NOTES[selectedProvTool]}
                           </div>
                         {/if}
                         {#if examplePayloadForTool(selectedProvTool)}

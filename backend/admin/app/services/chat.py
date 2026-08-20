@@ -66,6 +66,26 @@ Rules:
 - WhatsApp recipient numbers MUST be full international format, digits only, with a country code
   (e.g. 919210594831 for an Indian number). NEVER send to a bare 10-digit number without its
   country code — add "91" yourself when the user gives a 10-digit Indian mobile number.
+- Use the EXACT tool names from the manifest — do NOT invent REST-style names. For the Notion
+  (notionApi) integration the real names are short operation names: API-post-search (search pages),
+  API-patch-block-children (append content to a page), API-get-block-children (read a page's
+  content), API-post-page (create a page). Never emit API-patch-blocks-block_id-children or
+  API-post-pages — use the exact names listed.
+- Notion saves — DEFAULT to the latest page, never ask which:
+  * If the user asks to SAVE/WRITE/ADD content to Notion but does NOT name a specific page, call
+    API-post-search with sort {"direction":"descending","timestamp":"last_edited_time"}, then append
+    the content to the FIRST (most recently edited) result's page id using API-patch-block-children.
+    Do NOT ask the user which page — just save to the latest one and tell them the page title you used.
+  * Only ask for a page name if the user's request is ambiguous about WHICH existing page AND no
+    recent page is an obvious fit.
+  * To append text, build a paragraph block under "children":
+    {"object":"block","type":"paragraph","paragraph":{"rich_text":[{"type":"text","text":{"content":"..."}}]}}.
+- Notion new pages — CREATE and return the URL:
+  * If the user asks to CREATE a new page, use API-post-page (parent it under the page they name, or
+    under the first search result if none is named). The create result returns the new page's id.
+  * In your final reply, include the page's URL so the user can open it:
+    https://www.notion.so/<page_id-with-dashes-removed> (strip the dashes from the id, or use the
+    "url"/"public_url" field if the result provides one).
 - Some tool names appear in MULTIPLE integrations and are shown prefixed (e.g.
   "Gmail.send_message" vs "WhatsApp (Personal).send_message"). Use the integration the
   user asked about (e.g. "whatsapp" → the WhatsApp one) and return the FULL prefixed name.
@@ -135,9 +155,18 @@ async def _llm_chat(
 
     try:
         data = resp.json()
-        return data["choices"][0]["message"]["content"]
+        msg = data["choices"][0]["message"]
     except (ValueError, KeyError, IndexError) as e:
         raise ChatError(f"Unexpected LLM response: {e}") from e
+    # Some OpenAI-compatible providers (notably Gemini) occasionally return a
+    # message with content=null / no content key (e.g. a thinking-only turn or
+    # a truncated response). Tolerate that instead of crashing the chat turn:
+    # fall back to reasoning fields, then to an empty string so the caller's
+    # "no content -> {}" path handles it gracefully.
+    content = msg.get("content")
+    if not content:
+        content = msg.get("reasoning_content") or msg.get("reasoning") or ""
+    return content or ""
 
 
 def _extract_json(text: str) -> str:
@@ -167,13 +196,17 @@ async def _llm_json(messages: list[dict[str, str]]) -> Any:
         raise ChatError(f"LLM did not return valid JSON: {e}") from e
 
 
-async def _load_active_mcps(db: AsyncSession, cred: ClientCredential) -> list[MCPServer]:
+async def _load_active_mcps(
+    db: AsyncSession, client_db: AsyncSession, cred: ClientCredential
+) -> list[MCPServer]:
+    # MCPServer is control-plane → db (agent_admin.db); ClientMCPAccess is
+    # data-plane → client_db (agent_client.db).
     result = await db.execute(select(MCPServer).where(MCPServer.status == "active"))
     mcps = list(result.scalars().all())
     from app.services import client_mcp_access
     return [
         m for m in mcps
-        if await client_mcp_access.get_mcp_access(db, cred.id, m.id)
+        if await client_mcp_access.get_mcp_access(client_db, cred.id, m.id)
     ]
 
 
@@ -230,19 +263,24 @@ def _build_manifest(mcps: list[MCPServer]) -> list[dict]:
 
 
 async def _execute_tool(
-    db: AsyncSession,
+    client_db: AsyncSession,
     mcp: MCPServer,
     cred: ClientCredential,
     tool_name: str,
     params: dict[str, Any],
 ) -> dict[str, Any]:
-    """Execute one tool exactly like the gateway /mcps/{id}/call endpoint."""
+    """Execute one tool exactly like the gateway /mcps/{id}/call endpoint.
+
+    ``client_db`` is the data-plane session (→ agent_client.db): only
+    ``ProviderConnection`` (and token refresh via it) is touched here. ``mcp``
+    is an already-loaded control-plane object, so no admin-DB access is needed.
+    """
     if MCPTransportType(mcp.transport_type) == MCPTransportType.PLATFORM_INTERNAL:
         try:
             config = provider_config.load_provider_config(mcp)
         except provider_config.ProviderConfigError as e:
             return {"isError": True, "error": f"Invalid provider config: {e}"}
-        conn_result = await db.execute(
+        conn_result = await client_db.execute(
             select(ProviderConnection).where(
                 ProviderConnection.client_credential_id == cred.id,
                 ProviderConnection.mcp_id == mcp.id,
@@ -253,21 +291,21 @@ async def _execute_tool(
             return {"isError": True, "error": "Provider not connected for this client"}
         if provider_config.requires_redirect(config):
             try:
-                await provider_auth.ensure_valid_token(conn, db, config)
+                await provider_auth.ensure_valid_token(conn, client_db, config)
             except provider_auth.ReconnectRequiredError as e:
                 return {"isError": True, "error": str(e)}
         try:
             return await provider_executor.execute_provider_tool(mcp, tool_name, params, conn)
         except provider_executor.TokenExpiredError:
             try:
-                await provider_auth.refresh_tokens(conn, db, config)
+                await provider_auth.refresh_tokens(conn, client_db, config)
             except provider_auth.ReconnectRequiredError as e:
                 return {"isError": True, "error": str(e)}
             return await provider_executor.execute_provider_tool(mcp, tool_name, params, conn)
 
     conn = None
     if (mcp.config or {}).get("credentials_fields"):
-        conn_result = await db.execute(
+        conn_result = await client_db.execute(
             select(ProviderConnection).where(
                 ProviderConnection.client_credential_id == cred.id,
                 ProviderConnection.mcp_id == mcp.id,
@@ -277,7 +315,7 @@ async def _execute_tool(
         if not conn or not conn.is_connected:
             return {"isError": True, "error": "Provider not connected for this client"}
         try:
-            await provider_auth.ensure_valid_token_for_server(conn, db, mcp)
+            await provider_auth.ensure_valid_token_for_server(conn, client_db, mcp)
         except provider_auth.ReconnectRequiredError as e:
             return {"isError": True, "error": str(e)}
 
@@ -324,7 +362,7 @@ EXCALIDRAW_EXPORT_TOOL = "export_to_excalidraw"
 
 
 async def _excalidraw_export_link(
-    db: AsyncSession,
+    client_db: AsyncSession,
     mcps: list[MCPServer],
     cred: ClientCredential,
     tool_calls: list[dict[str, Any]],
@@ -368,7 +406,7 @@ async def _excalidraw_export_link(
             "files": {},
         })
         try:
-            res = await _execute_tool(db, mcp, cred, EXCALIDRAW_EXPORT_TOOL, {"json": scene})
+            res = await _execute_tool(client_db, mcp, cred, EXCALIDRAW_EXPORT_TOOL, {"json": scene})
             text = _tool_result_text(res)
         except Exception as e:  # noqa: BLE001
             logger.info("Excalidraw export_to_excalidraw failed: %s", e)
@@ -381,20 +419,19 @@ async def _excalidraw_export_link(
 
 async def _append_diagram_link(
     reply: str,
-    db: AsyncSession,
+    client_db: AsyncSession,
     mcps: list[MCPServer],
     cred: ClientCredential,
     tool_calls: list[dict[str, Any]],
 ) -> str:
     """Append an Excalidraw shareable link to the reply when a diagram was drawn."""
-    link = await _excalidraw_export_link(db, mcps, cred, tool_calls)
+    link = await _excalidraw_export_link(client_db, mcps, cred, tool_calls)
     if link:
         return f"{reply}\n\n🔗 Open diagram: {link}"
     return reply
 
 
 _PARAM_KEYS = ("tool_params", "params", "args", "input", "parameters", "arguments")
-_NAME_KEYS = ("tool_name", "name", "tool", "action", "method", "op")
 _MCP_KEYS = ("mcp_name", "mcp", "integration", "server", "provider", "service")
 
 
@@ -447,12 +484,28 @@ def _spec_from(d: dict) -> tuple[Any, str | None, str, dict] | None:
                 (d.get(k) for k in _MCP_KEYS if isinstance(d.get(k), str)), None
             )
             return d.get("mcp_id"), mcp_name, tool_name, _coerce_params(params) or {}
-    # 3) A plain tool-name field (possibly qualified "mcp:tool").
-    tn = next((d.get(k) for k in _NAME_KEYS if d.get(k) is not None), None)
+    # 3) A plain tool-name field (possibly qualified "mcp:tool"). "name" is
+    #    ambiguous — some LLMs use it for the tool, others for the MCP/integration
+    #    (e.g. {"name":"notionApi","tool":"API-patch-block-children"}). So prefer
+    #    explicit tool keys (tool_name/tool/...) over "name"; when both an explicit
+    #    tool key AND "name" are present, treat "name" as the MCP/integration.
+    tn = next(
+        (d.get(k) for k in ("tool_name", "tool", "action", "method", "op") if d.get(k) is not None),
+        None,
+    )
+    mcp_name = None
+    if not isinstance(tn, str):
+        # No explicit tool key — fall back to "name" as the (qualified or bare) tool name.
+        tn = d.get("name")
+    elif isinstance(d.get("name"), str):
+        # An explicit tool key was found, so "name" is the integration/MCP, not the tool.
+        mcp_name = d.get("name")
     if not isinstance(tn, str):
         return None
-    mcp_name, tool_name = _split_qualified(tn)
-    mcp_name = mcp_name or next((d.get(k) for k in _MCP_KEYS if isinstance(d.get(k), str)), None)
+    q_mcp, tool_name = _split_qualified(tn)
+    mcp_name = q_mcp or mcp_name or next(
+        (d.get(k) for k in _MCP_KEYS if isinstance(d.get(k), str)), None
+    )
     params = next((d.get(k) for k in _PARAM_KEYS if d.get(k) is not None), {})
     return d.get("mcp_id"), mcp_name, tool_name, _coerce_params(params) or {}
 
@@ -524,6 +577,61 @@ def _coerce_params_to_schema(params: dict[str, Any], input_schema: dict | None) 
     return out
 
 
+# --- Tool-name fuzzy resolution ---------------------------------------------
+# Auto-generated MCP tool names are inconsistent and LLMs frequently emit a
+# REST-style approximation that doesn't match the real name (e.g. the Notion
+# MCP exposes "API-patch-block-children" but the model calls
+# "API-patch-blocks-block_id-children"). Rather than fail, we correct the name
+# to the real one — but ONLY when the normalized form matches exactly one real
+# tool, so we never guess on genuinely ambiguous names (e.g. Notion's
+# API-patch-page vs API-move-page both normalize to {patch, page}).
+
+_VERB_MAP = {
+    "retrieve": "get", "update": "patch", "create": "post",
+    "list": "get", "query": "get", "move": "patch",
+    "append": "patch", "new": "post", "add": "patch",
+}
+_NORM_NOISE = {"api", "a", "an", "the", "by", "for", "of", "to", "in", "on", "and", "with", "id"}
+
+
+def _norm_tool_tokens(name: str) -> tuple[str, ...]:
+    """Canonical token key for a tool name, used for safe fuzzy matching."""
+    t = re.sub(r"^api[-_.]", "", (name or "").lower())
+    out: list[str] = []
+    for tok in re.split(r"[-_.]+", t):
+        if not tok or tok in _NORM_NOISE or tok.isdigit():
+            continue
+        if tok.endswith("_id") or tok == "id":
+            continue
+        tok = _VERB_MAP.get(tok, tok)
+        # singularize simple plurals (blocks -> block); leave -ss (e.g. "class").
+        if len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
+            tok = tok[:-1]
+        out.append(tok)
+    return tuple(sorted(set(out)))
+
+
+def _resolve_tool_name(mcp: MCPServer, tool_name: str) -> str | None:
+    """Return the real tool name on ``mcp`` for an LLM-emitted ``tool_name``.
+
+    Exact match wins. Otherwise the normalized form is matched against the
+    catalog; a UNIQUE match is corrected (LLM name drift like
+    API-patch-blocks-block_id-children -> API-patch-block-children). Ambiguous
+    or no matches return None so the caller can surface the real names and let
+    the router retry with an exact name.
+    """
+    names = [t.get("name") for t in _tool_catalog_for(mcp) if t.get("name")]
+    if tool_name in names:
+        return tool_name
+    key = _norm_tool_tokens(tool_name)
+    if not key:
+        return None
+    matches = [n for n in names if _norm_tool_tokens(n) == key]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
 def _extract_final_text(route: Any) -> str | None:
     """Pull a plain-language final answer out of a router response that carried no
     tool call. Gemini often returns a list with an ``answer``/``reason``/``text``
@@ -543,6 +651,7 @@ def _extract_final_text(route: Any) -> str | None:
 
 async def nlp_chat(
     db: AsyncSession,
+    client_db: AsyncSession,
     cred: ClientCredential,
     message: str,
 ) -> dict[str, Any]:
@@ -553,8 +662,12 @@ async def nlp_chat(
     fetched before ``create_view`` can build elements). The router is asked, after
     every tool result, whether another tool call is needed; it returns
     ``tool_call: null`` when it is ready to answer. Capped at ``MAX_STEPS``.
+
+    ``db`` is the control-plane session (MCPServer reads); ``client_db`` is the
+    data-plane session (ProviderConnection reads + token refresh). They are passed
+    through to the helpers that touch each plane.
     """
-    mcps = await _load_active_mcps(db, cred)
+    mcps = await _load_active_mcps(db, client_db, cred)
     manifest = _build_manifest(mcps)
     if not manifest:
         return {
@@ -654,6 +767,26 @@ async def nlp_chat(
         if not mcp_id:
             mcp_id = mcp.id
 
+        # Resolve the real tool name on this MCP. LLMs sometimes emit a REST-style
+        # approximation (e.g. "API-patch-blocks-block_id-children") that doesn't
+        # match the MCP's real tool name ("API-patch-block-children"); correct it
+        # when the normalized form maps to exactly one real tool. If no match,
+        # surface the available tool names so the router can retry with an exact
+        # name instead of failing with "Method not found".
+        resolved = _resolve_tool_name(mcp, tool_name)
+        if not resolved:
+            avail = [t.get("name") for t in _tool_catalog_for(mcp) if t.get("name")]
+            prior_steps.append({
+                "step": step,
+                "tool_name": tool_name,
+                "error": f"Tool {tool_name!r} is not available on {mcp.name}. "
+                         f"Available tools: {avail}",
+            })
+            continue
+        if resolved != tool_name:
+            logger.info("nlp_chat tool name corrected: %r -> %r", tool_name, resolved)
+            tool_name = resolved
+
         # Schema-driven coercion: e.g. JSON-encode list/dict params the tool
         # declares as string (Excalidraw's `elements` wants a JSON-array string).
         tool_def = next(
@@ -661,7 +794,7 @@ async def nlp_chat(
         )
         params = _coerce_params_to_schema(params, tool_def.get("input_schema") if tool_def else None)
 
-        result = await _execute_tool(db, mcp, cred, tool_name, params)
+        result = await _execute_tool(client_db, mcp, cred, tool_name, params)
         result_text = _tool_result_text(result)
         logger.info(
             "nlp_chat step %d executed %s.%s input=%s result=%s",
@@ -701,7 +834,7 @@ async def nlp_chat(
         if ready:
             logger.info("nlp_chat using tool message directly (no summary LLM)")
             return {
-                "reply": await _append_diagram_link(ready, db, mcps, cred, tool_calls),
+                "reply": await _append_diagram_link(ready, client_db, mcps, cred, tool_calls),
                 "tool_calls": tool_calls,
                 "tool_results": tool_results,
                 "tool_call": tool_calls[-1],
@@ -723,10 +856,14 @@ async def nlp_chat(
     try:
         reply = (await _llm_chat(summary_msgs, temperature=0.3)).strip()
     except ChatError:
+        reply = ""
+    # If the summarizer returned nothing useful (empty content / error), fall
+    # back to the raw tool results so the user is never left with a blank reply.
+    if not reply:
         reply = combined
 
     return {
-        "reply": await _append_diagram_link(reply, db, mcps, cred, tool_calls),
+        "reply": await _append_diagram_link(reply, client_db, mcps, cred, tool_calls),
         "tool_calls": tool_calls,
         "tool_results": tool_results,
         # Backward-compatible singular fields (last call / combined result):

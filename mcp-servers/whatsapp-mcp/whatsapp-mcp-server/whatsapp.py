@@ -22,7 +22,10 @@ except Exception:  # noqa: BLE001 - run standalone without the shared logging mo
 
 logger = logging.getLogger("whatsapp.mcp")
 
-MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
+MESSAGES_DB_PATH = os.environ.get(
+    "WHATSAPP_STORE_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store'),
+) + "/messages.db"
 WHATSAPP_API_BASE_URL = os.environ.get("WHATSAPP_API_BASE_URL", "http://localhost:8080/api")
 DEFAULT_COUNTRY_CODE = os.environ.get("DEFAULT_COUNTRY_CODE", "91")
 

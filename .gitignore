@@ -41,6 +41,7 @@ yarn-error.log*
 *.db-shm
 *.db-wal
 agent_admin.db
+agent_client.db
 
 # Logs & Diagnostics
 *.log
@@ -50,6 +51,10 @@ logs/
 mcp-servers/whatsapp-mcp/whatsapp-bridge/store/*
 !mcp-servers/whatsapp-mcp/whatsapp-bridge/store/.gitkeep
 mcp-servers/whatsapp-mcp/claude_desktop_config.json
+
+# Gmail MCP (GongRzhe) OAuth keys + credentials — never commit these
+mcp-servers/gmail-mcp/*
+!mcp-servers/gmail-mcp/.gitkeep
 
 # OS & Editor
 .DS_Store

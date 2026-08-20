@@ -15,8 +15,6 @@
   let errorMsg = "";
   let loading = false;
   let pingResults = {};
-  let unlinkState = {}; // {mcpId: {busy, done, error, message}}
-  $: isWhatsAppBridge = (m) => (m.server_url_or_cmd || '').includes('whatsapp-mcp');
   $: hasCredentials = (m) => Array.isArray(m.config?.credentials_fields) && m.config.credentials_fields.length > 0;
 
   // --- Simple form state ---
@@ -29,11 +27,6 @@
   let formAuthorizeUrl = "";
   let formTokenUrl = "";
   let formScope = "";
-
-  // --- Preset state (platform_internal REST providers: QuickBooks, Gmail, …) ---
-  let presetNames = [];
-  let selectedPreset = "";
-  let loadedPresetConfig = null; // full preset JSON, saved verbatim when present
 
   $: isStdio = formTransport === "stdio";
   $: isPlatformInternal = formTransport === "platform_internal";
@@ -96,8 +89,6 @@
     formScope = "";
     credFields = [];
     formEnvVarsJson = "{}";
-    selectedPreset = "";
-    loadedPresetConfig = null;
     mcpJsonInput = "";
     mcpJsonError = "";
     mcpJsonApplied = "";
@@ -107,41 +98,6 @@
     discoverResult = null;
     errorMsg = "";
     isModalOpen = true;
-    loadPresetNames();
-  }
-
-  async function loadPresetNames() {
-    if (presetNames.length) return;
-    try {
-      const res = await fetch('/api/v1/presets', { headers: { 'Authorization': `Bearer ${token}` } });
-      if (res.ok) presetNames = await res.json();
-    } catch (e) { /* presets are optional — ignore */ }
-  }
-
-  async function applyPreset() {
-    if (!selectedPreset) return;
-    errorMsg = "";
-    try {
-      const res = await fetch(`/api/v1/presets/${encodeURIComponent(selectedPreset)}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      if (!res.ok) throw new Error("Could not load preset");
-      const cfg = await res.json();
-      // A preset carries a complete, known-good provider contract (auth URLs,
-      // environments, HTTP tool templates). Keep it verbatim rather than
-      // round-tripping it through the simplified fields, which would lose the
-      // parts this form does not model.
-      loadedPresetConfig = cfg;
-      formTransport = "platform_internal";
-      if (!formName) formName = cfg.name || selectedPreset;
-      if (!formDesc) formDesc = `${cfg.name || selectedPreset} integration`;
-      formAuthType = cfg.auth_scheme || "none";
-      credFields = (cfg.credentials_fields || []).map(f => ({
-        name: f.name || "", label: f.label || f.name, type: f.type || "text", secret: !!f.secret, env: f.env || ""
-      }));
-    } catch (err) {
-      errorMsg = err.message;
-    }
   }
 
   // --- "Paste MCP config JSON" ------------------------------------------
@@ -205,6 +161,32 @@
   };
   const TOKEN_STORE_RE = /TOKEN_STORE|TOKEN_PATH|CREDENTIALS_FILE/i;
 
+  // Public, fixed OAuth endpoints for providers the platform recognizes by
+  // env-var prefix. These are the same constants the provider's own SDK
+  // hardcodes (e.g. intuit-oauth) — pre-filling them saves the admin from
+  // pasting known-good values and from the typos that break the flow (Intuit
+  // rejects a missing/wrong scope or token URL). Only fills EMPTY fields, so
+  // an admin who typed their own values is never clobbered.
+  const KNOWN_OAUTH_DEFAULTS = [
+    {
+      prefix: "QUICKBOOKS_",
+      label: "Intuit (QuickBooks Online)",
+      authorize_url: "https://appcenter.intuit.com/app/connect/oauth2",
+      token_url: "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer",
+      scope: "com.intuit.quickbooks.accounting",
+    },
+  ];
+
+  function applyKnownOAuthDefaults(env) {
+    const keys = Object.keys(env || {});
+    const match = KNOWN_OAUTH_DEFAULTS.find(d => keys.some(k => k.startsWith(d.prefix)));
+    if (!match) return null;
+    if (!formAuthorizeUrl.trim()) formAuthorizeUrl = match.authorize_url;
+    if (!formTokenUrl.trim()) formTokenUrl = match.token_url;
+    if (!formScope.trim()) formScope = match.scope;
+    return match;
+  }
+
   function classifyOAuthEnv(key) {
     for (const [configKey, re] of Object.entries(OAUTH_OUTPUT_RE)) {
       if (re.test(key)) return configKey;
@@ -238,7 +220,13 @@
         continue;
       }
 
-      const perClient = looksLikePlaceholder(value) || isSecret || PER_CLIENT_KEY_RE.test(key);
+      // A value that is a filesystem path (e.g. "/mcp-servers/gmail-mcp/credentials.json")
+      // is a shared location, not a client secret — never classify it per-client,
+      // even when the key name trips the secret/credential heuristics.
+      const isPathValue = typeof value === "string" &&
+        (value.startsWith("/") || value.startsWith("./") || value.startsWith("~/"));
+      const perClient = !isPathValue &&
+        (looksLikePlaceholder(value) || isSecret || PER_CLIENT_KEY_RE.test(key));
       if (!perClient) {
         shared[key] = value;
         continue;
@@ -295,10 +283,61 @@
       return;
     }
 
+    // A pasted config may declare per-client credential fields directly
+    // (generic: a README ships a `credentials_fields` / `credentialsFields`
+    // array). The GongRzhe Gmail server is special-cased so its two path
+    // fields are auto-added whenever that JSON is pasted.
+    const declaredFields = []
+      .concat(Array.isArray(cfg.credentials_fields) ? cfg.credentials_fields : [])
+      .concat(Array.isArray(cfg.credentialsFields) ? cfg.credentialsFields : [])
+      .filter((f) => f && f.name && f.name.trim())
+      .map((f) => ({
+        name: f.name.trim(),
+        label: f.label || f.name,
+        type: f.type || "text",
+        secret: !!f.secret,
+        env: f.env || f.name.trim(),
+      }));
+
+    const isGmailCfg = (o) =>
+      o?.command === "npx" &&
+      Array.isArray(o?.args) &&
+      o.args.some((a) => String(a).includes("@gongrzhe/server-gmail-autoauth-mcp"));
+
+    const GMAIL_PATH_FIELDS = isGmailCfg(cfg)
+      ? [
+          {
+            name: "GMAIL_OAUTH_KEYS_JSON",
+            label: "Gmail OAuth keys (gcp-oauth.keys.json from Google Cloud Console)",
+            type: "textarea",
+            secret: true,
+            env: "GMAIL_OAUTH_PATH",
+            file: "/mcp-servers/gmail-mcp/{client_id}/gcp-oauth.keys.json",
+          },
+        ]
+      : [];
+
+    // Per-client field envs hold the client's own values — never shared env
+    // vars, so exclude them from the env classification below.
+    const perClientEnvNames = new Set(
+      [...declaredFields, ...GMAIL_PATH_FIELDS].map((f) => f.env).filter(Boolean)
+    );
+    const envForClassify = {};
+    if (cfg.env && typeof cfg.env === "object") {
+      for (const [k, v] of Object.entries(cfg.env)) {
+        if (!perClientEnvNames.has(k)) envForClassify[k] = v;
+      }
+    }
+
     const notes = [];
     if (cfg.command) {
       formTransport = "stdio";
-      const args = Array.isArray(cfg.args) ? cfg.args : [];
+      const args = Array.isArray(cfg.args) ? [...cfg.args] : [];
+      for (const f of declaredFields) {
+        if (f.env && !args.some((a) => String(a).includes("{"))) {
+          args.push(`{${f.env}}`);
+        }
+      }
       // The backend splits this back apart with shlex, so quote anything that
       // would not survive the round trip.
       formUrlOrCmd = [cfg.command, ...args].map(shellQuote).join(" ");
@@ -310,12 +349,12 @@
       notes.push(kind === "sse" ? "SSE endpoint" : "Streamable HTTP endpoint");
     }
 
-    if (cfg.env && typeof cfg.env === "object" && Object.keys(cfg.env).length) {
-      lastPastedEnv = cfg.env;
+    if (Object.keys(envForClassify).length) {
+      lastPastedEnv = envForClassify;
       // A README that lists a refresh token / realm id is describing a server
       // whose credentials come out of an OAuth flow — the client can't type
       // those, so the platform must run the flow and inject the results.
-      const probe = splitEnvIntoSharedAndCredentials(cfg.env, { oauth: true });
+      const probe = splitEnvIntoSharedAndCredentials(envForClassify, { oauth: true });
       const wantsOAuth = Boolean(
         probe.oauthEnv.refresh_token_env || probe.oauthEnv.access_token_env
       );
@@ -324,25 +363,63 @@
       const shared = Object.keys(JSON.parse(formEnvVarsJson || "{}"));
       if (shared.length) notes.push(`${shared.length} shared env var(s)`);
       if (credFields.length) notes.push(`${credFields.length} client credential(s)`);
-      if (wantsOAuth) notes.push("OAuth-supplied token + realm");
+      if (wantsOAuth) {
+        const known = applyKnownOAuthDefaults(envForClassify);
+        notes.push("OAuth-supplied token + realm");
+        if (known) {
+          // Reveal the endpoints so the admin sees what was filled (and can edit).
+          showAdvancedAuth = true;
+          notes.push(`${known.label} endpoints pre-filled`);
+        }
+      }
     } else {
       lastPastedEnv = null;
       derivedOAuthEnv = {};
       credFields = [];
       formAuthType = "none";
     }
+
+    // Merge in per-client fields: declared in the JSON (generic) and/or
+    // auto-added for the GongRzhe Gmail server.
+    for (const f of [...declaredFields, ...GMAIL_PATH_FIELDS]) {
+      if (!credFields.some((c) => c.name === f.name)) credFields.push(f);
+    }
+    if (declaredFields.length) notes.push(`${declaredFields.length} credential field(s) from JSON`);
+    if (isGmailCfg(cfg)) {
+      // The GongRzhe server authenticates per client from pasted OAuth keys.
+      // Switch to the authorization-code flow: the platform runs the exchange
+      // on the client's behalf and writes credentials.json from the result.
+      formAuthType = "oauth2_auth_code";
+      if (!formAuthorizeUrl.trim()) formAuthorizeUrl = "https://accounts.google.com/o/oauth2/auth";
+      if (!formTokenUrl.trim()) formTokenUrl = "https://oauth2.googleapis.com/token";
+      if (!formScope.trim()) formScope = "https://www.googleapis.com/auth/gmail.modify";
+      Object.assign(derivedOAuthEnv, {
+        keys_file_field: "GMAIL_OAUTH_KEYS_JSON",
+        tokens_file: "/mcp-servers/gmail-mcp/{client_id}/credentials.json",
+        refresh_expires_in_field: "refresh_token_expires_in",
+        extra_authorize_params: {
+          access_type: "offline",
+          prompt: "consent",
+          include_granted_scopes: "true",
+        },
+      });
+      const envJson = (() => { try { return JSON.parse(formEnvVarsJson || "{}"); } catch (_) { return {}; } })();
+      if (!envJson.GMAIL_CREDENTIALS_PATH) {
+        envJson.GMAIL_CREDENTIALS_PATH = "/mcp-servers/gmail-mcp/{client_id}/credentials.json";
+      }
+      formEnvVarsJson = JSON.stringify(envJson, null, 2);
+      showAdvancedAuth = true;
+      notes.push("Gmail: OAuth flow (paste keys) configured");
+    }
+    if ((declaredFields.length || GMAIL_PATH_FIELDS.length) && formAuthType !== "oauth2_auth_code") {
+      formAuthType = "api_key";
+      showAdvancedAuth = true;
+    }
+
     if (!formName && name) formName = name;
 
     onTransportChange();
     mcpJsonApplied = `Applied ${notes.join(" + ")}. Review below, then Add Server.`;
-  }
-
-  function clearPreset() {
-    loadedPresetConfig = null;
-    selectedPreset = "";
-    credFields = [];
-    formAuthType = "none";
-    formTransport = "websocket";
   }
 
   let discovering = false;
@@ -404,62 +481,62 @@
           const out = { name: f.name.trim(), label: f.label || f.name, type: f.type || "text", secret: !!f.secret };
           // stdio servers receive credentials as process env vars, not headers.
           if (isStdio && f.env && f.env.trim()) out.env = f.env.trim();
+          // A `file` template means the value is written to disk per client and
+          // the env var carries the file path (e.g. Gmail credentials.json).
+          if (isStdio && f.file && String(f.file).trim()) out.file = String(f.file).trim();
           return out;
         });
 
-      let config;
-      if (loadedPresetConfig) {
-        // Preset carries its own complete contract — save it verbatim.
-        config = { ...loadedPresetConfig };
-      } else {
-        if (isOAuth && (!formAuthorizeUrl.trim() || !formTokenUrl.trim())) {
-          throw new Error("OAuth 2.0 requires both an Authorize URL and a Token URL");
+      if (isOAuth && (!formAuthorizeUrl.trim() || !formTokenUrl.trim())) {
+        throw new Error("OAuth 2.0 requires both an Authorize URL and a Token URL");
+      }
+      if (isOAuth) {
+        const names = new Set(cleanCredFields.map(f => f.name));
+        // A `keys_file_field` config means the client pastes the whole provider
+        // keys file (e.g. Google's gcp-oauth.keys.json) and the platform unpacks
+        // client_id/client_secret from it — no separate fields needed.
+        if (!derivedOAuthEnv.keys_file_field && (!names.has("client_id") || !names.has("client_secret"))) {
+          throw new Error("OAuth 2.0 needs 'client_id' and 'client_secret' credential fields");
         }
-        if (isOAuth) {
-          const names = new Set(cleanCredFields.map(f => f.name));
-          if (!names.has("client_id") || !names.has("client_secret")) {
-            throw new Error("OAuth 2.0 needs 'client_id' and 'client_secret' credential fields");
-          }
+      }
+      if (isStdio && formAuthType !== "none") {
+        const missing = cleanCredFields.filter(f => !f.env);
+        if (missing.length) {
+          throw new Error(
+            `stdio servers pass credentials as env vars — set an "Env var" for: ${missing.map(f => f.name).join(", ")}`
+          );
         }
-        if (isStdio && formAuthType !== "none") {
-          const missing = cleanCredFields.filter(f => !f.env);
-          if (missing.length) {
-            throw new Error(
-              `stdio servers pass credentials as env vars — set an "Env var" for: ${missing.map(f => f.name).join(", ")}`
-            );
-          }
-        }
+      }
 
-        let auth = {};
-        if (formAuthType === "api_key") {
-          auth = { header_name: formHeaderName || "Authorization", header_prefix: formHeaderPrefix || "" };
-        } else if (isOAuth) {
-          auth = {
-            authorize_url: formAuthorizeUrl.trim(),
-            token_url: formTokenUrl.trim(),
-            header_name: formHeaderName || "Authorization",
-            header_prefix: formHeaderPrefix ?? "Bearer ",
-            refresh: true,
-            auth_style: "http_basic",
-          };
-          if (formScope.trim()) auth.scope = formScope.trim();
-        }
-        // Env vars the platform fills from the OAuth result (refresh token,
-        // realm id) and the path the server rotates its own tokens into.
-        Object.assign(auth, derivedOAuthEnv);
-
-        config = {
-          provider: slugify(formName),
-          auth_scheme: formAuthType,
-          auth,
-          credentials_fields: cleanCredFields,
-          tools: [],
+      let auth = {};
+      if (formAuthType === "api_key") {
+        auth = { header_name: formHeaderName || "Authorization", header_prefix: formHeaderPrefix || "" };
+      } else if (isOAuth) {
+        auth = {
+          authorize_url: formAuthorizeUrl.trim(),
+          token_url: formTokenUrl.trim(),
+          header_name: formHeaderName || "Authorization",
+          header_prefix: formHeaderPrefix ?? "Bearer ",
+          refresh: true,
+          auth_style: "http_basic",
         };
-        // The tenant id arrives as a query param on the OAuth callback, which is
-        // the only way to learn it — the client never sees it.
-        if (isOAuth && derivedOAuthEnv.realm_id_env) {
-          config.realm_id_source = "callback_query";
-        }
+        if (formScope.trim()) auth.scope = formScope.trim();
+      }
+      // Env vars the platform fills from the OAuth result (refresh token,
+      // realm id) and the path the server rotates its own tokens into.
+      Object.assign(auth, derivedOAuthEnv);
+
+      const config = {
+        provider: slugify(formName),
+        auth_scheme: formAuthType,
+        auth,
+        credentials_fields: cleanCredFields,
+        tools: [],
+      };
+      // The tenant id arrives as a query param on the OAuth callback, which is
+      // the only way to learn it — the client never sees it.
+      if (isOAuth && derivedOAuthEnv.realm_id_env) {
+        config.realm_id_source = "callback_query";
       }
 
       const body = {
@@ -522,22 +599,6 @@
       await onRefresh();
     } catch (err) {
       alert("Failed to delete MCP server");
-    }
-  }
-
-  async function handleUnlinkDevice(mcpId) {
-    if (!confirm("Unlink WhatsApp device?\n\nSession (whatsapp.db) delete hoga aur bridge restart hoga — naya QR dikhega. Phone pe bhi Linked Devices se remove ho jayega.")) return;
-    unlinkState = { ...unlinkState, [mcpId]: { busy: true, done: false, error: '', message: '' } };
-    try {
-      const res = await fetch(`/api/v1/mcps/${mcpId}/unlink-device`, {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Unlink failed');
-      unlinkState = { ...unlinkState, [mcpId]: { busy: false, done: true, error: '', message: data.message } };
-    } catch (err) {
-      unlinkState = { ...unlinkState, [mcpId]: { busy: false, done: false, error: err.message, message: '' } };
     }
   }
 
@@ -618,20 +679,6 @@
             </span>
           {/if}
 
-          {#if isWhatsAppBridge(m)}
-            {#if unlinkState[m.id]?.busy}
-              <span class="text-xs text-amber-400 animate-pulse">Unlinking…</span>
-            {:else}
-              <button
-                on:click={() => handleUnlinkDevice(m.id)}
-                class="px-3 py-1.5 bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white rounded-lg transition-colors font-semibold"
-                title="Delete whatsapp.db session + restart bridge → naya QR"
-              >
-                Unlink Device
-              </button>
-            {/if}
-          {/if}
-
           <button
             on:click={() => handleDelete(m.id)}
             class="p-1.5 text-slate-400 hover:text-rose-400 hover:bg-slate-800 rounded-lg transition-colors"
@@ -639,17 +686,6 @@
             <Trash2 class="w-4 h-4" />
           </button>
         </div>
-
-        {#if unlinkState[m.id]?.message}
-          <div class="text-[11px] text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 rounded-lg p-2 leading-relaxed">
-            {unlinkState[m.id].message}
-          </div>
-        {/if}
-        {#if unlinkState[m.id]?.error}
-          <div class="text-[11px] text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-lg p-2 leading-relaxed">
-            {unlinkState[m.id].error}
-          </div>
-        {/if}
       </div>
     {/each}
   </div>
@@ -664,74 +700,36 @@
   {/if}
 
   <div class="space-y-4">
-    <!-- Preset loader: known-good REST providers (QuickBooks, Gmail, Notion, …) -->
-    <div class="p-3 bg-emerald-500/5 border border-emerald-500/20 rounded-xl">
-      <label class="block text-xs font-semibold text-emerald-400 uppercase tracking-wider mb-1">
-        Start from a preset (optional)
+    <!-- Paste the JSON block every MCP server's README ships with -->
+    <div class="p-3 bg-blue-500/5 border border-blue-500/20 rounded-xl">
+      <label class="block text-xs font-semibold text-blue-400 uppercase tracking-wider mb-1">
+        Paste the server's MCP config JSON
       </label>
-      <div class="flex items-end gap-2">
-        <select
-          bind:value={selectedPreset}
-          class="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-500"
-        >
-          <option value="">— Build it manually —</option>
-          {#each presetNames as p}
-            <option value={p}>{p}</option>
-          {/each}
-        </select>
-        <button type="button" on:click={applyPreset} disabled={!selectedPreset}
-          class="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-sm font-semibold rounded-xl transition-colors">
-          Load
-        </button>
-      </div>
-      {#if loadedPresetConfig}
-        <div class="mt-2 flex items-center justify-between text-[11px]">
-          <span class="text-emerald-300">
-            ✓ Loaded <b>{loadedPresetConfig.name || selectedPreset}</b> —
-            {(loadedPresetConfig.tools || []).length} tools, {loadedPresetConfig.auth_scheme} auth.
-            Clients connect with their own account.
-          </span>
-          <button type="button" on:click={clearPreset} class="text-slate-400 hover:text-rose-400 underline">clear</button>
+      <textarea
+        bind:value={mcpJsonInput}
+        on:input={autoApplyMcpJson}
+        on:blur={() => applyMcpJson()}
+        rows="4"
+        placeholder={'{\n  "command": "node",\n  "args": ["/mcp-servers/foo/dist/index.js"],\n  "env": { "FOO_ENV": "sandbox" }\n}'}
+        class="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-blue-200 focus:outline-none focus:border-blue-500"
+      ></textarea>
+      <p class="mt-2 text-[11px] text-slate-500">
+        Copy it straight from the server's README — the <code class="text-blue-300">mcpServers</code> wrapper is fine too.
+        Applied as soon as it's valid: fills in transport, command/URL and env vars below.
+      </p>
+      {#if mcpJsonError}
+        <div class="mt-2 p-2 bg-rose-500/10 border border-rose-500/25 rounded-lg text-[11px] text-rose-300">{mcpJsonError}</div>
+      {/if}
+      {#if mcpJsonApplied}
+        <div class="mt-2 p-2 bg-emerald-500/10 border border-emerald-500/25 rounded-lg text-[11px] text-emerald-300">
+          ✓ {mcpJsonApplied}
+          <div class="mt-1 text-slate-400">
+            Anything in <code class="text-emerald-300">env</code> is shared by every client. Per-client secrets belong in
+            Credential Fields below, not here.
+          </div>
         </div>
-      {:else}
-        <p class="mt-1 text-[11px] text-slate-500">
-          Presets are ready-made REST providers with their tools and OAuth already configured.
-        </p>
       {/if}
     </div>
-
-    {#if !loadedPresetConfig}
-      <!-- Paste the JSON block every MCP server's README ships with -->
-      <div class="p-3 bg-blue-500/5 border border-blue-500/20 rounded-xl">
-        <label class="block text-xs font-semibold text-blue-400 uppercase tracking-wider mb-1">
-          Or paste the server's MCP config JSON
-        </label>
-        <textarea
-          bind:value={mcpJsonInput}
-          on:input={autoApplyMcpJson}
-          on:blur={() => applyMcpJson()}
-          rows="4"
-          placeholder={'{\n  "command": "node",\n  "args": ["/mcp-servers/foo/dist/index.js"],\n  "env": { "FOO_ENV": "sandbox" }\n}'}
-          class="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-blue-200 focus:outline-none focus:border-blue-500"
-        ></textarea>
-        <p class="mt-2 text-[11px] text-slate-500">
-          Copy it straight from the server's README — the <code class="text-blue-300">mcpServers</code> wrapper is fine too.
-          Applied as soon as it's valid: fills in transport, command/URL and env vars below.
-        </p>
-        {#if mcpJsonError}
-          <div class="mt-2 p-2 bg-rose-500/10 border border-rose-500/25 rounded-lg text-[11px] text-rose-300">{mcpJsonError}</div>
-        {/if}
-        {#if mcpJsonApplied}
-          <div class="mt-2 p-2 bg-emerald-500/10 border border-emerald-500/25 rounded-lg text-[11px] text-emerald-300">
-            ✓ {mcpJsonApplied}
-            <div class="mt-1 text-slate-400">
-              Anything in <code class="text-emerald-300">env</code> is shared by every client. Per-client secrets belong in
-              Credential Fields below, not here.
-            </div>
-          </div>
-        {/if}
-      </div>
-    {/if}
 
     <div>
       <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Server Name</label>
@@ -764,7 +762,7 @@
           <option value="websocket">Streamable HTTP (recommended)</option>
           <option value="sse">SSE</option>
           <option value="stdio">STDIO (local command)</option>
-          <option value="platform_internal">Platform-Internal (direct REST — presets)</option>
+          <option value="platform_internal">Platform-Internal (direct REST)</option>
         </select>
       </div>
 
@@ -860,17 +858,6 @@
       </div>
     {/if}
 
-    {#if loadedPresetConfig}
-      <div class="p-3 bg-slate-950/40 border border-slate-800 rounded-xl text-[11px] text-slate-400 space-y-1">
-        <div class="text-xs font-semibold text-slate-300 uppercase tracking-wider">Preset contract (saved as-is)</div>
-        <div>Auth: <span class="text-emerald-300 font-mono">{loadedPresetConfig.auth_scheme}</span></div>
-        <div>Client supplies: <span class="text-emerald-300 font-mono">{(loadedPresetConfig.credentials_fields || []).map(f => f.name).join(', ') || '—'}</span></div>
-        <div>Tools: <span class="text-emerald-300 font-mono">{(loadedPresetConfig.tools || []).length}</span></div>
-        {#if (loadedPresetConfig.environments || []).length}
-          <div>Environments: <span class="text-emerald-300 font-mono">{loadedPresetConfig.environments.map(e => e.name).join(', ')}</span></div>
-        {/if}
-      </div>
-    {:else}
     <!-- What the client will be asked for. Worked out from the pasted config,
          so adding a server needs nothing but the config itself. -->
     <div class="p-3 bg-slate-950/40 border border-slate-800 rounded-xl">
@@ -961,45 +948,48 @@
       {/if}
     </div>
     {/if}
-    {/if}
 
-    {#if loadedPresetConfig || showAdvancedAuth}
+    {#if showAdvancedAuth}
     <div class="p-3 bg-slate-950/40 border border-slate-800 rounded-xl">
       <div class="flex items-center justify-between mb-2">
         <span class="text-xs font-semibold text-slate-300 uppercase tracking-wider">Credential Fields (client fills these in to connect)</span>
-        {#if !loadedPresetConfig}
-          <button type="button" on:click={addCredField} class="text-xs px-2 py-1 bg-purple-600/30 hover:bg-purple-600 text-purple-200 rounded">+ Add field</button>
-        {/if}
+        <button type="button" on:click={addCredField} class="text-xs px-2 py-1 bg-purple-600/30 hover:bg-purple-600 text-purple-200 rounded">+ Add field</button>
       </div>
       <p class="text-[11px] text-slate-500 mb-2">
-        {#if loadedPresetConfig}
-          Defined by the preset — shown read-only.
-        {:else}
-          Leave empty for a public/no-auth server. Secret values are Fernet-encrypted at rest and never sent back to any UI.
-        {/if}
+        Leave empty for a public/no-auth server. Secret values are Fernet-encrypted at rest and never sent back to any UI.
       </p>
       {#each credFields as cf, i}
         <div class="grid grid-cols-12 gap-2 mb-1.5">
-          <input type="text" bind:value={cf.name} placeholder="name (e.g. token)" disabled={!!loadedPresetConfig}
-            class="col-span-3 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white font-mono disabled:opacity-60" />
-          <input type="text" bind:value={cf.label} placeholder="label (e.g. GitHub Token)" disabled={!!loadedPresetConfig}
-            class="{isStdio ? 'col-span-3' : 'col-span-5'} bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white disabled:opacity-60" />
+          <input type="text" bind:value={cf.name} placeholder="name (e.g. token)"
+            class="col-span-3 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white font-mono" />
+          <input type="text" bind:value={cf.label} placeholder="label (e.g. GitHub Token)"
+            class="{isStdio ? 'col-span-3' : 'col-span-5'} bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white" />
           {#if isStdio}
-            <input type="text" bind:value={cf.env} placeholder="ENV_VAR" disabled={!!loadedPresetConfig}
-              class="col-span-2 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-emerald-300 font-mono disabled:opacity-60" />
+            <input type="text" bind:value={cf.env} placeholder="ENV_VAR"
+              class="col-span-2 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-emerald-300 font-mono" />
           {/if}
-          <select bind:value={cf.type} disabled={!!loadedPresetConfig}
-            class="col-span-2 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white disabled:opacity-60">
+          <select bind:value={cf.type}
+            class="col-span-2 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white">
             <option value="text">text</option>
             <option value="password">password</option>
+            <option value="textarea">textarea</option>
           </select>
           <label class="col-span-1 flex items-center justify-center gap-1 text-[10px] text-slate-300" title="secret">
-            <input type="checkbox" bind:checked={cf.secret} disabled={!!loadedPresetConfig} /> secret
+            <input type="checkbox" bind:checked={cf.secret} /> secret
           </label>
-          {#if !loadedPresetConfig}
-            <button type="button" on:click={() => removeCredField(i)} class="col-span-1 px-2 text-rose-400 hover:bg-slate-800 rounded">✕</button>
-          {/if}
+          <button type="button" on:click={() => removeCredField(i)} class="col-span-1 px-2 text-rose-400 hover:bg-slate-800 rounded">✕</button>
         </div>
+        {#if cf.type === 'textarea' && isStdio}
+          <div class="flex flex-col gap-1 mb-2 px-1">
+            <input type="text" bind:value={cf.file} placeholder="/mcp-servers/.../{client_id}/credentials.json"
+              class="bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-[11px] text-purple-300 font-mono focus:outline-none focus:border-purple-500" />
+            <p class="text-[10px] text-slate-500">
+              Paste-a-file field: the client's value is written to this per-client path
+              (<code class="text-purple-300">{"{client_id}"}</code> expands) and the <b>Env var</b> above
+              receives the file path.
+            </p>
+          </div>
+        {/if}
       {/each}
     </div>
     {/if}

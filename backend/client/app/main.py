@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from typing import Dict, Any
@@ -9,6 +10,7 @@ import os
 import sys
 import time
 import logging
+import httpx
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -16,7 +18,9 @@ from starlette.requests import Request
 # Ensure admin models, services, and deps can be imported (shared code lives in backend/admin).
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..", "backend/admin")))
 
-from app.core.database import engine, Base, AsyncSessionLocal, get_db
+from app.core.database import (
+    engine, engine_client, Base, AsyncSessionLocal, ClientSessionLocal, get_db, get_client_db, init_db,
+)
 from app.core.logging import setup_logging
 from app.api.deps import verify_client_credential
 from app.models.client_credential import ClientCredential
@@ -46,10 +50,32 @@ _request_log = logging.getLogger("http.request")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    # Partitioned create_all across the two engines (mirrors admin): control-plane
+    # tables on `engine` (agent_admin.db), data-plane tables on `engine_client`
+    # (agent_client.db). The client backend reads MCPServer/ClientCredential from
+    # the control plane and reads/writes ProviderConnection/ClientMCPAccess on
+    # the data plane.
+    from app.models.user import User
+    from app.models.tool import OpenSourceTool
+    from app.models.mcp import MCPServer
+    from app.models.third_party_api import ThirdPartyAPI
+    from app.models.client_credential import ClientCredential
+    from app.models.provider_connection import ProviderConnection
+    from app.models.client_mcp_access import ClientMCPAccess
+
+    control_tables = [
+        User.__table__, OpenSourceTool.__table__, MCPServer.__table__,
+        ThirdPartyAPI.__table__, ClientCredential.__table__,
+    ]
+    data_tables = [ProviderConnection.__table__, ClientMCPAccess.__table__]
+
+    # Fresh-clone safe: init_db creates the file + empty tables only if the
+    # database is absent; an existing database is preserved as-is.
+    await init_db(engine, control_tables, label="control plane (agent_admin.db)")
+    await init_db(engine_client, data_tables, label="data plane (agent_client.db)")
     yield
     await engine.dispose()
+    await engine_client.dispose()
 
 app = FastAPI(
     title="Agent Client API Service",
@@ -166,21 +192,40 @@ async def call_service(
 @app.get("/api/v1/client/mcps")
 async def list_mcps(
     cred: ClientCredential = Depends(verify_client_credential),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db)
 ):
     result = await db.execute(select(MCPServer).where(MCPServer.status == "active"))
     mcps = result.scalars().all()
     disabled_ids = set()
+    provider_conns = {}
     if mcps:
-        acc_result = await db.execute(
+        acc_result = await client_db.execute(
             select(ClientMCPAccess).where(
                 ClientMCPAccess.client_credential_id == cred.id,
                 ClientMCPAccess.enabled == False,  # noqa: E712
             )
         )
         disabled_ids = {a.mcp_id for a in acc_result.scalars().all()}
-    return [
-        {
+
+        conn_result = await client_db.execute(
+            select(ProviderConnection).where(
+                ProviderConnection.client_credential_id == cred.id
+            )
+        )
+        for c in conn_result.scalars().all():
+            provider_conns[c.mcp_id] = c
+
+    response = []
+    for m in mcps:
+        req_cred = _requires_client_credentials(m)
+        conn = provider_conns.get(m.id)
+        if conn and _is_whatsapp_bridge(m):
+            await _sync_whatsapp_status(client_db, conn)
+
+        prov_conn = _is_provider_actually_connected(conn, m)
+
+        response.append({
             "id": m.id,
             "name": m.name,
             "description": m.description,
@@ -189,10 +234,36 @@ async def list_mcps(
             "capabilities": {"tools": _live_catalog_for_mcp(m, db)},
             "status": m.status,
             "enabled": m.id not in disabled_ids,
-            "requires_credentials": _requires_client_credentials(m),
-        }
-        for m in mcps
-    ]
+            "requires_credentials": req_cred,
+            "provider_connected": prov_conn if req_cred else True,
+        })
+    return response
+
+
+def _is_provider_actually_connected(conn: ProviderConnection | None, mcp: MCPServer) -> bool:
+    if not conn or not conn.is_connected:
+        return False
+    if _is_whatsapp_bridge(mcp):
+        return bool(conn.is_connected)
+
+    config = mcp.config or {}
+    auth_scheme = config.get("auth_scheme") or (conn.auth_scheme if conn else "")
+
+    if auth_scheme in ("oauth2", "oauth2_auth_code"):
+        tokens = conn.tokens_encrypted or {}
+        return bool(tokens.get("access_token") or tokens.get("refresh_token"))
+
+    fields = config.get("credentials_fields") or []
+    if fields:
+        creds = conn.credentials_encrypted or {}
+        for f in fields:
+            f_name = f.get("name") if isinstance(f, dict) else f
+            is_req = f.get("required", True) if isinstance(f, dict) else True
+            if is_req and not creds.get(f_name):
+                return False
+        return True
+
+    return bool(conn.is_connected)
 
 
 def _live_catalog_for_mcp(mcp: MCPServer, db: AsyncSession) -> list:
@@ -208,14 +279,20 @@ def _live_catalog_for_mcp(mcp: MCPServer, db: AsyncSession) -> list:
 def _requires_client_credentials(mcp: MCPServer) -> bool:
     """True if the admin declared a client credential schema for this server
     (any transport) — the client must connect with their own credential
-    before discover/call can reach it."""
-    return bool((mcp.config or {}).get("credentials_fields"))
+    before discover/call can reach it. The bundled WhatsApp bridge is also
+    per-client (each client links their own number via QR)."""
+    return bool((mcp.config or {}).get("credentials_fields")) or _is_whatsapp_bridge(mcp)
+
+
+def _is_whatsapp_bridge(mcp: MCPServer) -> bool:
+    """True for the bundled WhatsApp bridge server (QR-linked per client)."""
+    return "whatsapp-mcp" in (mcp.server_url_or_cmd or "")
 
 
 async def _get_client_provider_connection(
-    db: AsyncSession, client_credential_id: int, mcp_id: int
+    client_db: AsyncSession, client_credential_id: int, mcp_id: int
 ) -> ProviderConnection | None:
-    result = await db.execute(
+    result = await client_db.execute(
         select(ProviderConnection).where(
             ProviderConnection.client_credential_id == client_credential_id,
             ProviderConnection.mcp_id == mcp_id,
@@ -224,17 +301,151 @@ async def _get_client_provider_connection(
     return result.scalar_one_or_none()
 
 
-@app.get("/api/v1/client/mcps/{mcp_id}/tools")
-async def list_mcp_tools(
+# --- WhatsApp bridge (per-client QR linking) ---
+WHATSAPP_BRIDGE_URL = os.environ.get("WHATSAPP_BRIDGE_URL", "http://whatsapp_bridge:8080/api/sessions")
+
+
+def _whatsapp_bridge_session_url(client_credential_id: int) -> str:
+    return f"{WHATSAPP_BRIDGE_URL}/{client_credential_id}"
+
+
+async def _ensure_whatsapp_connection(
+    client_db: AsyncSession, cred: ClientCredential, mcp: MCPServer
+) -> ProviderConnection:
+    """Create (if missing) the per-client ProviderConnection row that
+    `_requires_client_credentials` gates on. The real "linked" state lives in
+    the bridge; this row's is_connected mirrors it for discover/call gating."""
+    conn = await _get_client_provider_connection(client_db, cred.id, mcp.id)
+    if conn is None:
+        config = provider_config.load_provider_config(mcp)
+        conn = ProviderConnection(
+            client_credential_id=cred.id,
+            mcp_id=mcp.id,
+            provider=config.get("provider", mcp.provider or "whatsapp"),
+            auth_scheme="none",
+            is_connected=False,
+        )
+        client_db.add(conn)
+        await client_db.commit()
+        await client_db.refresh(conn)
+    return conn
+
+
+async def _sync_whatsapp_status(
+    client_db: AsyncSession, conn: ProviderConnection
+) -> dict:
+    """Sync the bridge's link state into conn.is_connected (best-effort)."""
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(f"{_whatsapp_bridge_session_url(conn.client_credential_id)}/status")
+            status = resp.json() if resp.status_code == 200 else {"linked": False, "connected": False}
+    except httpx.HTTPError:
+        status = {"linked": False, "connected": False}
+    linked = bool(status.get("linked"))
+    if conn.is_connected != linked:
+        conn.is_connected = linked
+        await client_db.commit()
+    return status
+
+
+@app.post("/api/v1/client/mcps/{mcp_id}/whatsapp/link")
+async def whatsapp_link(
     mcp_id: int,
     cred: ClientCredential = Depends(verify_client_credential),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db),
 ):
     result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
     mcp = result.scalar_one_or_none()
     if not mcp or mcp.status != "active":
         raise HTTPException(status_code=404, detail="MCP server not found or inactive")
-    if not await get_mcp_access(db, cred.id, mcp.id):
+    if not _is_whatsapp_bridge(mcp):
+        raise HTTPException(status_code=400, detail="This server does not use the WhatsApp bridge")
+    await _ensure_whatsapp_connection(client_db, cred, mcp)
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.post(f"{_whatsapp_bridge_session_url(cred.id)}/link")
+    if resp.status_code != 200:
+        raise HTTPException(status_code=502, detail=f"WhatsApp bridge error: {resp.text}")
+    data = resp.json()
+    linked = bool(data.get("linked"))
+    if linked:
+        conn = await _get_client_provider_connection(client_db, cred.id, mcp.id)
+        if conn and not conn.is_connected:
+            conn.is_connected = True
+            await client_db.commit()
+    return {"linked": linked, "qr_ready": bool(data.get("qr_ready"))}
+
+
+@app.get("/api/v1/client/mcps/{mcp_id}/whatsapp/qr")
+async def whatsapp_qr(
+    mcp_id: int,
+    cred: ClientCredential = Depends(verify_client_credential),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
+    mcp = result.scalar_one_or_none()
+    if not mcp or mcp.status != "active":
+        raise HTTPException(status_code=404, detail="MCP server not found or inactive")
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.get(f"{_whatsapp_bridge_session_url(cred.id)}/qr")
+    if resp.status_code != 200:
+        raise HTTPException(status_code=404, detail="QR not ready — start linking first")
+    return Response(content=resp.content, media_type="image/png")
+
+
+@app.get("/api/v1/client/mcps/{mcp_id}/whatsapp/status")
+async def whatsapp_status(
+    mcp_id: int,
+    cred: ClientCredential = Depends(verify_client_credential),
+    db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db),
+):
+    result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
+    mcp = result.scalar_one_or_none()
+    if not mcp or mcp.status != "active":
+        raise HTTPException(status_code=404, detail="MCP server not found or inactive")
+    conn = await _ensure_whatsapp_connection(client_db, cred, mcp)
+    return await _sync_whatsapp_status(client_db, conn)
+
+
+@app.post("/api/v1/client/mcps/{mcp_id}/whatsapp/unlink")
+async def whatsapp_unlink(
+    mcp_id: int,
+    cred: ClientCredential = Depends(verify_client_credential),
+    db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db),
+):
+    result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
+    mcp = result.scalar_one_or_none()
+    if not mcp or mcp.status != "active":
+        raise HTTPException(status_code=404, detail="MCP server not found or inactive")
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(f"{_whatsapp_bridge_session_url(cred.id)}/unlink")
+    except httpx.HTTPError:
+        resp = None
+    if resp is not None and resp.status_code != 200:
+        raise HTTPException(status_code=502, detail=f"WhatsApp bridge error: {resp.text}")
+    conn = await _get_client_provider_connection(client_db, cred.id, mcp.id)
+    if conn:
+        conn.is_connected = False
+        await client_db.commit()
+    await mcp_runtime.evict_client_session(mcp.id, cred.id)
+    return {"status": "unlinked"}
+
+
+@app.get("/api/v1/client/mcps/{mcp_id}/tools")
+async def list_mcp_tools(
+    mcp_id: int,
+    cred: ClientCredential = Depends(verify_client_credential),
+    db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db)
+):
+    result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
+    mcp = result.scalar_one_or_none()
+    if not mcp or mcp.status != "active":
+        raise HTTPException(status_code=404, detail="MCP server not found or inactive")
+    if not await get_mcp_access(client_db, cred.id, mcp.id):
         raise HTTPException(status_code=403, detail="MCP integration is disconnected for this client")
     return {"tools": _live_catalog_for_mcp(mcp, db)}
 
@@ -242,14 +453,15 @@ async def list_mcp_tools(
 async def disconnect_mcp(
     mcp_id: int,
     cred: ClientCredential = Depends(verify_client_credential),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db)
 ):
     result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
     mcp = result.scalar_one_or_none()
     if not mcp or mcp.status != "active":
         raise HTTPException(status_code=404, detail="MCP server not found or inactive")
     # Revoke any stored OAuth / provider token for this client.
-    conn_result = await db.execute(
+    conn_result = await client_db.execute(
         select(ProviderConnection).where(
             ProviderConnection.client_credential_id == cred.id,
             ProviderConnection.mcp_id == mcp.id,
@@ -259,34 +471,47 @@ async def disconnect_mcp(
     if conn and conn.is_connected:
         conn.is_connected = False
         conn.tokens_encrypted = {}
-        await db.commit()
-    await set_mcp_access(db, cred.id, mcp.id, enabled=False)
+        await client_db.commit()
+    await set_mcp_access(client_db, cred.id, mcp.id, enabled=False)
+    # Free the spawned process and remove the per-client credential files that
+    # pasted secrets materialized (e.g. Gmail keys/tokens), so they don't linger.
+    await mcp_runtime.evict_client_session(mcp.id, cred.id)
+    mcp_runtime.remove_cred_files(mcp.config or {}, cred.id)
+    # For the WhatsApp bridge, also unlink this client's number in the bridge.
+    if _is_whatsapp_bridge(mcp):
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                await client.post(f"{_whatsapp_bridge_session_url(cred.id)}/unlink")
+        except httpx.HTTPError:
+            pass
     return {"status": "disconnected", "mcp_id": mcp_id, "name": mcp.name}
 
 @app.post("/api/v1/client/mcps/{mcp_id}/connect")
 async def connect_mcp(
     mcp_id: int,
     cred: ClientCredential = Depends(verify_client_credential),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db)
 ):
     result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
     mcp = result.scalar_one_or_none()
     if not mcp or mcp.status != "active":
         raise HTTPException(status_code=404, detail="MCP server not found or inactive")
-    await set_mcp_access(db, cred.id, mcp.id, enabled=True)
+    await set_mcp_access(client_db, cred.id, mcp.id, enabled=True)
     return {"status": "connected", "mcp_id": mcp_id, "name": mcp.name}
 
 @app.post("/api/v1/client/mcps/{mcp_id}/discover")
 async def discover_mcp(
     mcp_id: int,
     cred: ClientCredential = Depends(verify_client_credential),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db)
 ):
     result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
     mcp = result.scalar_one_or_none()
     if not mcp or mcp.status != "active":
         raise HTTPException(status_code=404, detail="MCP server not found or inactive")
-    if not await get_mcp_access(db, cred.id, mcp.id):
+    if not await get_mcp_access(client_db, cred.id, mcp.id):
         raise HTTPException(status_code=403, detail="MCP integration is disconnected for this client")
 
     if MCPTransportType(mcp.transport_type) == MCPTransportType.PLATFORM_INTERNAL:
@@ -298,11 +523,13 @@ async def discover_mcp(
 
     conn = None
     if _requires_client_credentials(mcp):
-        conn = await _get_client_provider_connection(db, cred.id, mcp.id)
+        conn = await _get_client_provider_connection(client_db, cred.id, mcp.id)
+        if conn and _is_whatsapp_bridge(mcp):
+            await _sync_whatsapp_status(client_db, conn)
         if not conn or not conn.is_connected:
             raise HTTPException(status_code=401, detail="Provider not connected for this client")
         try:
-            await provider_auth.ensure_valid_token_for_server(conn, db, mcp)
+            await provider_auth.ensure_valid_token_for_server(conn, client_db, mcp)
         except provider_auth.ReconnectRequiredError as e:
             raise HTTPException(status_code=401, detail=str(e))
 
@@ -312,6 +539,7 @@ async def discover_mcp(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"MCP discovery failed: {e}")
+    # Cache discovered tools on the control-plane MCPServer row (→ agent_admin.db).
     mcp.capabilities = caps
     await db.commit()
     return {"status": "discovered", "transport_type": mcp.transport_type, "capabilities": caps}
@@ -321,13 +549,14 @@ async def call_mcp_tool(
     mcp_id: int,
     payload: Dict[str, Any],
     cred: ClientCredential = Depends(verify_client_credential),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db)
 ):
     result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
     mcp = result.scalar_one_or_none()
     if not mcp or mcp.status != "active":
         raise HTTPException(status_code=404, detail="MCP server not found or inactive")
-    if not await get_mcp_access(db, cred.id, mcp.id):
+    if not await get_mcp_access(client_db, cred.id, mcp.id):
         raise HTTPException(status_code=403, detail="MCP integration is disconnected for this client")
 
     tool_name = payload.get("tool_name", "default_tool")
@@ -339,7 +568,7 @@ async def call_mcp_tool(
             config = provider_config.load_provider_config(mcp)
         except provider_config.ProviderConfigError as e:
             raise HTTPException(status_code=400, detail=f"Invalid provider config: {e}")
-        conn_result = await db.execute(
+        conn_result = await client_db.execute(
             select(ProviderConnection).where(
                 ProviderConnection.client_credential_id == cred.id,
                 ProviderConnection.mcp_id == mcp.id,
@@ -350,25 +579,27 @@ async def call_mcp_tool(
             raise HTTPException(status_code=401, detail="Provider not connected for this client")
         if provider_config.requires_redirect(config):
             try:
-                await provider_auth.ensure_valid_token(conn, db, config)
+                await provider_auth.ensure_valid_token(conn, client_db, config)
             except provider_auth.ReconnectRequiredError as e:
                 raise HTTPException(status_code=401, detail=str(e))
         try:
             mcp_response = await provider_executor.execute_provider_tool(mcp, tool_name, params, conn)
         except provider_executor.TokenExpiredError:
             try:
-                await provider_auth.refresh_tokens(conn, db, config)
+                await provider_auth.refresh_tokens(conn, client_db, config)
             except provider_auth.ReconnectRequiredError as e:
                 raise HTTPException(status_code=401, detail=str(e))
             mcp_response = await provider_executor.execute_provider_tool(mcp, tool_name, params, conn)
     else:
         conn = None
         if _requires_client_credentials(mcp):
-            conn = await _get_client_provider_connection(db, cred.id, mcp.id)
+            conn = await _get_client_provider_connection(client_db, cred.id, mcp.id)
+            if conn and _is_whatsapp_bridge(mcp):
+                await _sync_whatsapp_status(client_db, conn)
             if not conn or not conn.is_connected:
                 raise HTTPException(status_code=401, detail="Provider not connected for this client")
             try:
-                await provider_auth.ensure_valid_token_for_server(conn, db, mcp)
+                await provider_auth.ensure_valid_token_for_server(conn, client_db, mcp)
             except provider_auth.ReconnectRequiredError as e:
                 raise HTTPException(status_code=401, detail=str(e))
         try:
@@ -442,16 +673,22 @@ async def nlp_chat_endpoint(
         raise HTTPException(status_code=400, detail="message is required")
 
     async def _run():
-        async with AsyncSessionLocal() as session:
-            return await nlp_chat(session, cred, message)
+        # Open both sessions manually (this route doesn't use Depends): the
+        # control-plane session (MCPServer reads) + the data-plane session
+        # (ProviderConnection reads + token refresh), per the two-engine split.
+        async with AsyncSessionLocal() as session, ClientSessionLocal() as client_session:
+            return await nlp_chat(session, client_session, cred, message)
 
-    task = await chat_tasks.submit(_run)
+    task = await chat_tasks.submit(_run, owner_id=cred.id)
     return {"task_id": task.task_id, "status": task.status}
 
 
 @app.get("/api/v1/client/chat/{task_id}")
-async def nlp_chat_status_endpoint(task_id: str):
-    task = chat_tasks.get(task_id)
+async def nlp_chat_status_endpoint(
+    task_id: str,
+    cred: ClientCredential = Depends(verify_client_credential),
+):
+    task = chat_tasks.get(task_id, owner_id=cred.id)
     if not task:
         raise HTTPException(status_code=404, detail="Chat task not found or expired")
     return task.to_dict()

@@ -19,12 +19,12 @@ from sqlalchemy import select
 
 from app.main import app
 from app.core.crypto import cipher
-from app.core.database import Base, get_db
+from app.core.database import Base, get_db, get_client_db
 from app.models.client_credential import ClientCredential, generate_client_api_key
 from app.models.mcp import MCPServer, MCPTransportType, MCPServerStatus
 from app.models.provider_connection import ProviderConnection
 from app.services import provider_auth
-from app.services.presets import load_preset
+from tests.fixtures.presets import load_preset
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 engine = create_async_engine(TEST_DATABASE_URL, echo=False)
@@ -39,11 +39,21 @@ async def override_get_db():
         yield session
 
 
+# Two-engine split: both deps resolve to the same in-memory engine so the OAuth
+# flow's ProviderConnection writes (via get_client_db) are visible to the test's
+# direct selects (via TestingSessionLocal) and vice-versa.
+async def override_get_client_db():
+    async with TestingSessionLocal() as session:
+        yield session
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def setup_db():
     global RAW_KEY, MCP_ID
-    original = app.dependency_overrides.get(get_db)
+    original_db = app.dependency_overrides.get(get_db)
+    original_client_db = app.dependency_overrides.get(get_client_db)
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_client_db] = override_get_client_db
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
@@ -69,10 +79,11 @@ async def setup_db():
     yield
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
-    if original is not None:
-        app.dependency_overrides[get_db] = original
-    else:
-        app.dependency_overrides.pop(get_db, None)
+    for dep, orig in ((get_db, original_db), (get_client_db, original_client_db)):
+        if orig is not None:
+            app.dependency_overrides[dep] = orig
+        else:
+            app.dependency_overrides.pop(dep, None)
 
 
 def _client():

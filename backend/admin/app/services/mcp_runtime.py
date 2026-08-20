@@ -167,20 +167,25 @@ def _build_auth_env(server: MCPServer, conn: ProviderConnection | None) -> dict[
     if config.get("auth_scheme") in (None, "", "none"):
         return {}
 
-    env: dict[str, str] = {}
+    env = dict(materialize_cred_files(config, conn))
     stored = conn.credentials_encrypted or {}
     for field in provider_config.get_credentials_fields(config):
         name, env_name = field.get("name"), field.get("env")
-        if not name or not env_name:
+        if not name:
             continue
-        value = stored.get(name, "")
+        if field.get("file"):
+            continue  # handled by materialize_cred_files
+        value = stored.get(name) or (stored.get(env_name) if env_name else "") or ""
         if field.get("secret") and isinstance(value, str) and value:
             try:
                 value = cipher.decrypt(value)
             except Exception:  # noqa: BLE001
                 pass
-        if value not in (None, ""):
+        if value in (None, ""):
+            continue
+        if env_name:
             env[env_name] = str(value)
+        env[name] = str(value)
 
     # Results of the OAuth flow the platform ran on the client's behalf. A local
     # server can't be sent through a browser, so it receives what that flow
@@ -197,6 +202,129 @@ def _build_auth_env(server: MCPServer, conn: ProviderConnection | None) -> dict[
         if env_name and value:
             env[env_name] = str(value)
     return env
+
+
+def materialize_cred_files(config: dict, conn: ProviderConnection) -> dict[str, str]:
+    """Write per-client credential fields that carry a ``file`` template to disk.
+
+    The spawned server expects the value on disk (e.g. the Gmail server's
+    ``gcp-oauth.keys.json`` / ``credentials.json``), not in the environment. The
+    decrypted value is written to a ``{client_id}``-scoped path (dir auto-
+    created) and ``{env_var: file_path}`` is returned so the caller can hand the
+    server the path instead of the raw value. Used lazily on session spawn and
+    eagerly at connect time so the files exist before the first tool call.
+    """
+    env: dict[str, str] = {}
+    stored = conn.credentials_encrypted or {}
+    client_key = str(conn.client_credential_id)
+    for field in provider_config.get_credentials_fields(config):
+        name, env_name, file_tmpl = field.get("name"), field.get("env"), field.get("file")
+        if not name or not env_name or not file_tmpl:
+            continue
+        value = stored.get(name, "")
+        if field.get("secret") and isinstance(value, str) and value:
+            try:
+                value = cipher.decrypt(value)
+            except Exception:  # noqa: BLE001
+                pass
+        if value in (None, ""):
+            continue
+        file_path = str(file_tmpl).replace("{client_id}", client_key)
+        directory = os.path.dirname(file_path)
+        if directory:
+            try:
+                os.makedirs(directory, exist_ok=True)
+            except OSError as e:  # noqa: PERF203
+                logger.warning("could not create cred file dir %s: %s", directory, e)
+        try:
+            with open(file_path, "w", encoding="utf-8") as fh:
+                fh.write(str(value))
+        except OSError as e:  # noqa: PERF203
+            logger.warning("could not write cred file %s: %s", file_path, e)
+            continue
+        env[env_name] = file_path
+    return env
+
+
+def remove_cred_files(config: dict, client_credential_id: int) -> None:
+    """Delete the per-client credential files a ``file`` template materialized.
+
+    Called on client disconnect so pasted secrets (e.g. Gmail keys/tokens) do
+    not linger on disk once the integration is disabled. Also removes the OAuth
+    tokens file the platform wrote from ``auth.tokens_file``.
+    """
+    paths = []
+    for field in provider_config.get_credentials_fields(config):
+        file_tmpl = field.get("file")
+        if file_tmpl:
+            paths.append(str(file_tmpl))
+    auth_tokens_file = (config.get("auth") or {}).get("tokens_file")
+    if auth_tokens_file:
+        paths.append(str(auth_tokens_file))
+    for file_tmpl in paths:
+        path = file_tmpl.replace("{client_id}", str(client_credential_id))
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+                logger.debug("removed cred file %s", path)
+        except OSError as e:  # noqa: PERF203
+            logger.warning("could not remove cred file %s: %s", path, e)
+
+
+def write_oauth_token_file(conn: ProviderConnection, config: dict) -> None:
+    """Write a spawned server's OAuth credentials file from platform-stored tokens.
+
+    After the platform completes the authorization-code exchange on a client's
+    behalf, the token lives in ``ProviderConnection.tokens_encrypted`` — but a
+    local stdio server (e.g. the GongRzhe Gmail server) authenticates from a
+    credentials file on disk instead. This materializes that file
+    (``auth.tokens_file``, ``{client_id}``-scoped) so the child self-auths.
+    """
+    auth_cfg = config.get("auth") or {}
+    tokens_file = auth_cfg.get("tokens_file")
+    if not tokens_file:
+        return
+    tokens = conn.tokens_encrypted or {}
+    access = tokens.get("access_token")
+    if access:
+        try:
+            access = cipher.decrypt(access)
+        except Exception:  # noqa: BLE001
+            pass
+    refresh = tokens.get("refresh_token")
+    if refresh:
+        try:
+            refresh = cipher.decrypt(refresh)
+        except Exception:  # noqa: BLE001
+            pass
+    if not access:
+        return
+    expires_ms = 0
+    if conn.token_expires_at is not None:
+        try:
+            expires_ms = int(conn.token_expires_at.timestamp() * 1000)
+        except (OverflowError, OSError, ValueError):  # noqa: PERF203
+            expires_ms = 0
+    payload = {
+        "access_token": access,
+        "refresh_token": refresh or "",
+        "scope": conn.scope or auth_cfg.get("scope", ""),
+        "token_type": "Bearer",
+        "expiry_date": expires_ms,
+    }
+    path = str(tokens_file).replace("{client_id}", str(conn.client_credential_id))
+    directory = os.path.dirname(path)
+    if directory:
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except OSError as e:  # noqa: PERF203
+            logger.warning("could not create token file dir %s: %s", directory, e)
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        logger.debug("wrote oauth token file %s", path)
+    except OSError as e:  # noqa: PERF203
+        logger.warning("could not write oauth token file %s: %s", path, e)
 
 
 def child_owns_refresh_token(config: dict) -> bool:
@@ -249,7 +377,28 @@ def _auth_fingerprint(headers: dict[str, str], env: dict[str, str]) -> str:
         for scope, items in (("h", headers), ("e", env))
         for k, v in sorted((items or {}).items())
     )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    digest += _file_fingerprint(env)
+    return digest
+
+
+def _file_fingerprint(env: dict[str, str]) -> str:
+    """Hash the contents of credential files the spawned server reads.
+
+    ``env`` maps env vars to paths (``materialize_cred_files`` / OAuth tokens
+    files). A local server reads its files once at startup, so if the tokens on
+    disk change (e.g. the OAuth callback just wrote ``credentials.json``) the
+    pooled session must be recreated or it keeps running with the old state.
+    """
+    digest = hashlib.sha256()
+    for value in env.values():
+        if isinstance(value, str) and value.startswith("/") and os.path.exists(value):
+            try:
+                with open(value, "rb") as fh:
+                    digest.update(fh.read())
+            except OSError:  # noqa: PERF203
+                continue
+    return digest.hexdigest()
 
 
 def _session_context(
@@ -277,9 +426,15 @@ def _session_context(
         cmd = server.server_url_or_cmd.strip()
         if not cmd:
             raise MCPRuntimeError("stdio MCP server has no command configured")
-        parts = shlex.split(cmd)
         # Per-client credentials win over the admin-wide env vars.
         env = {**os.environ, **(server.env_vars or {}), **(env_extra or {})}
+        if "{" in cmd and env_extra:
+            sub_ctx = {**env_extra}
+            for k, v in list(env_extra.items()):
+                sub_ctx[k.lower()] = v
+                sub_ctx[k.upper()] = v
+            cmd = provider_config._substitute(cmd, sub_ctx)
+        parts = shlex.split(cmd)
         # Strip uv activation vars: when the host process was started via `uv run`,
         # VIRTUAL_ENV points at the host project's venv. Leaking it into the spawned
         # MCP server makes `uv run` re-sync that server's project venv on every
@@ -453,6 +608,17 @@ async def _evict_pooled(entry: _PooledSession) -> None:
             pass
         entry.errlog = None
     logger.debug("pooled session evicted for mcp id=%s client=%s", entry.key[0], entry.key[1])
+
+
+async def evict_client_session(mcp_id: int, client_credential_id: int) -> None:
+    """Tear down the pooled session for one client of one server.
+
+    Used on client disconnect so the spawned process (and any token store it
+    writes) is freed instead of lingering in the pool.
+    """
+    entry = _POOL.get((mcp_id, client_credential_id))
+    if entry is not None:
+        await _evict_pooled(entry)
 
 
 async def _with_session(

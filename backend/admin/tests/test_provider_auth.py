@@ -5,7 +5,7 @@ import pytest
 from datetime import datetime, timezone
 
 from app.services import provider_auth
-from app.services.presets import load_preset
+from tests.fixtures.presets import load_preset
 from app.core.crypto import cipher
 
 

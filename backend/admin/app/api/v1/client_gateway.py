@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from app.core.database import get_db
+from app.core.database import get_db, get_client_db
 from app.api.deps import verify_client_credential
 from app.models.client_credential import ClientCredential
 from app.models.tool import OpenSourceTool
@@ -70,13 +70,14 @@ async def client_execute_tool(
 @router.get("/mcps")
 async def client_list_mcps(
     cred: ClientCredential = Depends(verify_client_credential),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db)
 ):
     result = await db.execute(select(MCPServer).where(MCPServer.status == "active"))
     mcps = result.scalars().all()
     disabled_ids = set()
     if mcps:
-        acc_result = await db.execute(
+        acc_result = await client_db.execute(
             select(ClientMCPAccess).where(
                 ClientMCPAccess.client_credential_id == cred.id,
                 ClientMCPAccess.enabled == False,  # noqa: E712
@@ -100,48 +101,53 @@ async def client_list_mcps(
 async def client_disconnect_mcp(
     mcp_id: int,
     cred: ClientCredential = Depends(verify_client_credential),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db)
 ):
     """Disconnect (disable) an MCP integration for this client."""
     result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
     mcp = result.scalar_one_or_none()
     if not mcp or mcp.status != "active":
         raise HTTPException(status_code=404, detail="MCP Server not found or inactive")
-    # Also revoke any OAuth / provider token connection.
+    # Also revoke any OAuth / provider token connection. This is a direct
+    # intra-app call (not via Depends), so both sessions are passed explicitly:
+    # db (control: MCPServer) + client_db (data: ProviderConnection).
     try:
         from app.api.v1.providers import disconnect_provider
-        await disconnect_provider(mcp_id, cred, db)
+        await disconnect_provider(mcp_id, cred, db, client_db)
     except Exception:  # noqa: BLE001
         pass
-    await client_mcp_access.set_mcp_access(db, cred.id, mcp_id, enabled=False)
+    await client_mcp_access.set_mcp_access(client_db, cred.id, mcp_id, enabled=False)
     return {"status": "disconnected", "mcp_id": mcp_id, "name": mcp.name}
 
 @router.post("/mcps/{mcp_id}/connect", status_code=status.HTTP_200_OK)
 async def client_connect_mcp(
     mcp_id: int,
     cred: ClientCredential = Depends(verify_client_credential),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db)
 ):
     """Re-enable an MCP integration for this client."""
     result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
     mcp = result.scalar_one_or_none()
     if not mcp or mcp.status != "active":
         raise HTTPException(status_code=404, detail="MCP Server not found or inactive")
-    await client_mcp_access.set_mcp_access(db, cred.id, mcp_id, enabled=True)
+    await client_mcp_access.set_mcp_access(client_db, cred.id, mcp_id, enabled=True)
     return {"status": "connected", "mcp_id": mcp_id, "name": mcp.name}
 
 @router.post("/mcps/{mcp_id}/discover")
 async def client_discover_mcp(
     mcp_id: int,
     cred: ClientCredential = Depends(verify_client_credential),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db)
 ):
     """List the real tools exposed by an MCP server (internal catalog or external tools/list)."""
     result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
     mcp = result.scalar_one_or_none()
     if not mcp or mcp.status != "active":
         raise HTTPException(status_code=404, detail="MCP Server not found or inactive")
-    if not await client_mcp_access.get_mcp_access(db, cred.id, mcp.id):
+    if not await client_mcp_access.get_mcp_access(client_db, cred.id, mcp.id):
         raise HTTPException(status_code=403, detail="MCP integration is disconnected for this client")
 
     if MCPTransportType(mcp.transport_type) == MCPTransportType.PLATFORM_INTERNAL:
@@ -153,7 +159,7 @@ async def client_discover_mcp(
 
     conn = None
     if (mcp.config or {}).get("credentials_fields"):
-        conn_result = await db.execute(
+        conn_result = await client_db.execute(
             select(ProviderConnection).where(
                 ProviderConnection.client_credential_id == cred.id,
                 ProviderConnection.mcp_id == mcp.id,
@@ -163,7 +169,7 @@ async def client_discover_mcp(
         if not conn or not conn.is_connected:
             raise HTTPException(status_code=401, detail="Provider not connected for this client")
         try:
-            await provider_auth.ensure_valid_token_for_server(conn, db, mcp)
+            await provider_auth.ensure_valid_token_for_server(conn, client_db, mcp)
         except provider_auth.ReconnectRequiredError as e:
             raise HTTPException(status_code=401, detail=str(e))
 
@@ -173,7 +179,7 @@ async def client_discover_mcp(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"MCP discovery failed: {e}")
-    # Cache discovered tools on the server row.
+    # Cache discovered tools on the control-plane MCPServer row (→ agent_admin.db).
     mcp.capabilities = caps
     await db.commit()
     return {"status": "discovered", "transport_type": mcp.transport_type, "capabilities": caps}
@@ -183,13 +189,14 @@ async def client_call_mcp(
     mcp_id: int,
     payload: Dict[str, Any],
     cred: ClientCredential = Depends(verify_client_credential),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db)
 ):
     result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
     mcp = result.scalar_one_or_none()
     if not mcp or mcp.status != "active":
         raise HTTPException(status_code=404, detail="MCP Server not found or inactive")
-    if not await client_mcp_access.get_mcp_access(db, cred.id, mcp.id):
+    if not await client_mcp_access.get_mcp_access(client_db, cred.id, mcp.id):
         raise HTTPException(status_code=403, detail="MCP integration is disconnected for this client")
 
     tool_name = payload.get("tool_name", "default_tool")
@@ -201,7 +208,7 @@ async def client_call_mcp(
             config = provider_config.load_provider_config(mcp)
         except provider_config.ProviderConfigError as e:
             raise HTTPException(status_code=400, detail=f"Invalid provider config: {e}")
-        conn_result = await db.execute(
+        conn_result = await client_db.execute(
             select(ProviderConnection).where(
                 ProviderConnection.client_credential_id == cred.id,
                 ProviderConnection.mcp_id == mcp.id,
@@ -212,7 +219,7 @@ async def client_call_mcp(
             raise HTTPException(status_code=401, detail="Provider not connected for this client")
         if provider_config.requires_redirect(config):
             try:
-                await provider_auth.ensure_valid_token(conn, db, config)
+                await provider_auth.ensure_valid_token(conn, client_db, config)
             except provider_auth.ReconnectRequiredError as e:
                 raise HTTPException(status_code=401, detail=str(e))
         try:
@@ -220,7 +227,7 @@ async def client_call_mcp(
         except provider_executor.TokenExpiredError:
             # Refresh once and retry (oauth2 only).
             try:
-                await provider_auth.refresh_tokens(conn, db, config)
+                await provider_auth.refresh_tokens(conn, client_db, config)
             except provider_auth.ReconnectRequiredError as e:
                 raise HTTPException(status_code=401, detail=str(e))
             mcp_response = await provider_executor.execute_provider_tool(mcp, tool_name, params, conn)
@@ -228,7 +235,7 @@ async def client_call_mcp(
         # Real external MCP execution.
         conn = None
         if (mcp.config or {}).get("credentials_fields"):
-            conn_result = await db.execute(
+            conn_result = await client_db.execute(
                 select(ProviderConnection).where(
                     ProviderConnection.client_credential_id == cred.id,
                     ProviderConnection.mcp_id == mcp.id,
@@ -238,7 +245,7 @@ async def client_call_mcp(
             if not conn or not conn.is_connected:
                 raise HTTPException(status_code=401, detail="Provider not connected for this client")
             try:
-                await provider_auth.ensure_valid_token_for_server(conn, db, mcp)
+                await provider_auth.ensure_valid_token_for_server(conn, client_db, mcp)
             except provider_auth.ReconnectRequiredError as e:
                 raise HTTPException(status_code=401, detail=str(e))
         try:

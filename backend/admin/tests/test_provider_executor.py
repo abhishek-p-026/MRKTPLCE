@@ -4,7 +4,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 import pytest
 
 from app.services import provider_config, provider_executor
-from app.services.presets import load_preset
+from tests.fixtures.presets import load_preset
 from app.core.crypto import cipher
 from app.models.mcp import MCPServer, MCPTransportType, MCPServerStatus
 from app.models.provider_connection import ProviderConnection
