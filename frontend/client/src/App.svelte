@@ -209,6 +209,26 @@
     }
   }
 
+  async function deleteThread(threadId) {
+    if (!threadId || !clientKey) return;
+    try {
+      const res = await fetch(`/api/v1/client/chat/history?thread_id=${encodeURIComponent(threadId)}`, {
+        method: 'DELETE',
+        headers: { 'X-Client-Key': clientKey }
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        throw new Error(errData?.detail || `Failed to delete thread (${res.status})`);
+      }
+      chatThreads = chatThreads.filter(t => t.thread_id !== threadId);
+      if (currentThreadId === threadId) {
+        newChat();
+      }
+    } catch (err) {
+      chatError = err.message;
+    }
+  }
+
   async function toggleMcp(mcp, action) {
     try {
       const res = await fetch(`/api/v1/client/mcps/${mcp.id}/${action}`, {
@@ -794,6 +814,7 @@
               {chatLoadingThreads}
               {newChat}
               {openThread}
+              {deleteThread}
             />
 
             <ChatWindow

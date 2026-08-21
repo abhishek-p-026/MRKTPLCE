@@ -1,16 +1,24 @@
 <script>
-  import { PanelLeftClose, PanelLeftOpen, Plus, MessageSquare } from '@lucide/svelte';
+  import { PanelLeftClose, PanelLeftOpen, Plus, MessageSquare, Trash2 } from '@lucide/svelte';
 
   export let chatThreads = [];
   export let currentThreadId = null;
   export let chatLoadingThreads = false;
   export let newChat = () => {};
   export let openThread = (id) => {};
+  export let deleteThread = (id) => {};
 
   let isCollapsed = false;
 
   function toggleCollapse() {
     isCollapsed = !isCollapsed;
+  }
+
+  function handleDelete(e, threadId) {
+    e.stopPropagation();
+    if (confirm("Delete this chat session history?")) {
+      deleteThread(threadId);
+    }
   }
 </script>
 
@@ -65,15 +73,24 @@
         <div class="text-[11px] text-slate-500 text-center py-4">No saved chats yet</div>
       {:else}
         {#each chatThreads as thread}
-          <button
-            on:click={() => openThread(thread.thread_id)}
-            class="w-full text-left px-2.5 py-2 rounded-lg transition-all cursor-pointer {currentThreadId === thread.thread_id ? 'bg-blue-600/20 border border-blue-500/40' : 'hover:bg-slate-800 border border-transparent'}"
-          >
-            <div class="text-xs text-slate-200 truncate">{thread.title || 'Untitled chat'}</div>
-            <div class="text-[10px] text-slate-500 truncate mt-0.5">
-              {thread.message_count} messages · {new Date(thread.updated_at).toLocaleString()}
-            </div>
-          </button>
+          <div class="group relative flex items-center justify-between rounded-lg transition-all {currentThreadId === thread.thread_id ? 'bg-blue-600/20 border border-blue-500/40' : 'hover:bg-slate-800 border border-transparent'}">
+            <button
+              on:click={() => openThread(thread.thread_id)}
+              class="flex-1 min-w-0 text-left px-2.5 py-2 cursor-pointer"
+            >
+              <div class="text-xs text-slate-200 truncate">{thread.title || 'Untitled chat'}</div>
+              <div class="text-[10px] text-slate-500 truncate mt-0.5">
+                {thread.message_count} messages · {new Date(thread.updated_at).toLocaleString()}
+              </div>
+            </button>
+            <button
+              on:click={(e) => handleDelete(e, thread.thread_id)}
+              class="p-1.5 opacity-0 group-hover:opacity-100 text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 rounded-md transition-all mr-1 cursor-pointer"
+              title="Delete chat thread"
+            >
+              <Trash2 class="w-3.5 h-3.5" />
+            </button>
+          </div>
         {/each}
       {/if}
     </div>

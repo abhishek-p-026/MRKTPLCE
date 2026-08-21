@@ -20,7 +20,13 @@ from app.services.nlp.manifest import (
     _resolve_tool_name,
     _tool_catalog_for,
 )
-from app.services.nlp.prompts import SUMMARY_PROMPT, SYSTEM_PROMPT
+from app.services.nlp.prompts import (
+    CLASSIFIER_PROMPT,
+    STRUCTURED_EXTRACT_PROMPT,
+    SUMMARY_PROMPT,
+    SYSTEM_PROMPT,
+    UI_RENDER_PROMPT,
+)
 from app.services.nlp.routing import (
     _coerce_params_to_schema,
     _extract_final_text,
@@ -31,6 +37,22 @@ from app.services.nlp.tool_executor import _execute_tool, _ready_message, _tool_
 logger = logging.getLogger(__name__)
 
 MAX_STEPS = 6
+
+
+async def _classify_query(message: str) -> str:
+    """Classify user query into "tool" or "general"."""
+    msgs = [
+        {"role": "system", "content": CLASSIFIER_PROMPT},
+        {"role": "user", "content": message},
+    ]
+    try:
+        res = await _llm_chat(msgs, max_tokens=200)
+        cleaned = res.strip().lower()
+        logger.info("Raw classifier model output: %r", cleaned)
+        return cleaned
+    except Exception as e:
+        logger.exception("_classify_query failed with exception:")
+        return "tool"  # Default fallback
 
 
 async def nlp_chat(
@@ -51,6 +73,29 @@ async def nlp_chat(
     data-plane session (ProviderConnection reads + token refresh). They are passed
     through to the helpers that touch each plane.
     """
+    intent = await _classify_query(message)
+    logger.info("nlp_chat classification intent=%r for message=%r", intent, message)
+    if "general" in intent:
+        logger.info("nlp_chat classified query as general: %r", message)
+        reply_msgs = [
+            {
+                "role": "system",
+                "content": "You are a helpful conversational assistant. Provide a direct, friendly, and beautifully formatted answer matching the user's tone (formal or informal). Do not mention tools or MCP integrations unless directly asked.",
+            },
+            {"role": "user", "content": message},
+        ]
+        try:
+            reply = (await _llm_chat(reply_msgs)).strip()
+        except ChatError as e:
+            reply = str(e)
+        return {
+            "reply": reply,
+            "tool_calls": [],
+            "tool_results": [],
+            "tool_call": None,
+            "tool_result": None,
+        }
+
     mcps = await _load_active_mcps(db, client_db, cred)
     manifest = _build_manifest(mcps)
     if not manifest:
@@ -143,6 +188,17 @@ async def nlp_chat(
             else:
                 mcp = candidates[0] if candidates else None
         if not mcp:
+            if step == 1:
+                # If we couldn't find a matching MCP on step 1, the LLM probably just replied
+                # with structured text we mis-parsed as a tool call. Fall back to returning the text!
+                reason = _extract_final_text(route) or "No matching tool was found for that request."
+                return {
+                    "reply": reason,
+                    "tool_calls": tool_calls,
+                    "tool_results": tool_results,
+                    "tool_call": None,
+                    "tool_result": None,
+                }
             prior_steps.append(
                 {"step": step, "tool_name": tool_name, "error": "Selected integration is not available"}
             )
@@ -232,14 +288,40 @@ async def nlp_chat(
         f"{(tr[:2500]).strip()}"
         for i, (tc, tr) in enumerate(zip(tool_calls, tool_results))
     )
-    summary_msgs = [
-        {"role": "system", "content": SUMMARY_PROMPT.format(result=digest[:12000])},
+    # Phase 1: Try to extract a structured JSON response from the tool results
+    extract_msgs = [
+        {"role": "system", "content": STRUCTURED_EXTRACT_PROMPT.format(result=digest[:12000])},
         {"role": "user", "content": message},
     ]
+    structured_json = None
     try:
-        reply = (await _llm_chat(summary_msgs, temperature=0.3)).strip()
-    except ChatError:
-        reply = ""
+        structured_json = await _llm_json(extract_msgs)
+    except Exception as e:
+        logger.warning("nlp_chat structured extraction failed: %s", e)
+
+    reply = ""
+    # Phase 2: If we successfully extracted structured JSON, render it to beautiful Markdown
+    if structured_json and isinstance(structured_json, dict) and structured_json:
+        logger.info("nlp_chat extracted structured JSON: %s", json.dumps(structured_json, ensure_ascii=False))
+        render_msgs = [
+            {"role": "system", "content": UI_RENDER_PROMPT.format(json_data=json.dumps(structured_json, ensure_ascii=False))},
+            {"role": "user", "content": "Generate the beautiful user-facing Markdown."},
+        ]
+        try:
+            reply = (await _llm_chat(render_msgs, temperature=0.2)).strip()
+        except Exception as e:
+            logger.warning("nlp_chat beautiful Markdown rendering failed: %s", e)
+
+    # Fall back to the traditional SUMMARY_PROMPT if the structured pipeline failed or was bypassed
+    if not reply:
+        summary_msgs = [
+            {"role": "system", "content": SUMMARY_PROMPT.format(result=digest[:12000])},
+            {"role": "user", "content": message},
+        ]
+        try:
+            reply = (await _llm_chat(summary_msgs, temperature=0.3)).strip()
+        except ChatError:
+            reply = ""
     # If the summarizer returned nothing useful (empty content / error), fall
     # back to the raw tool results so the user is never left with a blank reply.
     if not reply:

@@ -1,6 +1,6 @@
 <script>
   import { Bot, Send, Loader2 } from '@lucide/svelte';
-  import { linkify } from '../utils/linkify.js';
+  import { formatResponse } from '../utils/formatResponse.js';
 
   export let chatMessages = [];
   export let chatInput = '';
@@ -49,7 +49,7 @@
         {#each chatMessages as msg}
           <div class="flex {msg.role === 'user' ? 'justify-end' : 'justify-start'}">
             <div class="max-w-[85%] rounded-2xl px-4 py-3 text-sm shadow-md {msg.role === 'user' ? 'bg-blue-600 text-white rounded-br-xs' : 'bg-slate-900/40 border border-slate-800/80 backdrop-blur-md text-slate-200 rounded-bl-xs'}">
-              <div class="whitespace-pre-wrap break-words leading-relaxed">{@html linkify(msg.text)}</div>
+              <div class="whitespace-pre-wrap break-words leading-relaxed">{@html formatResponse(msg.text)}</div>
               {#if msg.tool_calls && msg.tool_calls.length}
                 <div class="mt-2.5 pt-2 border-t border-slate-800/60 space-y-1">
                   {#each msg.tool_calls as tc, i}

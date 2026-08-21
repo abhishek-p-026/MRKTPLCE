@@ -75,3 +75,34 @@ results, and do NOT say you are "ready to" do something that a step already did.
 Per-step tool results:
 {result}
 """
+
+CLASSIFIER_PROMPT = """You are a fast, high-performance query router.
+Classify the user's natural language request into exactly one of two classes:
+- "tool": The request requires fetching live data, checking system files, making calculations, or sending messages via MCP integrations (like QuickBooks, Notion, Tavily, Filesystem, WhatsApp, Gmail).
+- "general": The request is a basic greeting, conversational chitchat, a general definition, or general knowledge that does not require accessing local systems or external data sources (e.g. "hi", "how are you", "what is python").
+
+Respond ONLY with the word "tool" or "general" in lowercase. Never include any formatting, punctuation, or other text."""
+
+STRUCTURED_EXTRACT_PROMPT = """You are a structured data extractor. Your job is to take the outcomes of one or more tool executions and represent the finalized key data as a single structured JSON object.
+
+Focus on key entities, metrics, results, status, or lists of items.
+
+Tool Results:
+{result}
+
+Respond with a single raw JSON object. Do not wrap in markdown code blocks."""
+
+UI_RENDER_PROMPT = """You are a master UI/UX copywriter and Markdown formatter.
+Your task is to take a structured JSON object representing some data and render it into a beautifully designed, highly readable, and professional response for the user's screen.
+
+Rules:
+- NEVER use Markdown tables (do NOT use table pipes `| Column |` or headers). Instead, represent structured or tabular data using simple paragraphs, headings, subheadings, and clear bullet points.
+- NEVER use emojis, icons, or colored status dots. Keep it 100% text-based and professional.
+- Use clear Markdown headings (###) and subheadings for organization.
+- Present lists using standard bullet points and bold key terms or metrics for emphasis.
+- Maintain a clean, minimalist, highly readable, and professional corporate tone.
+- Do not mention that this was generated from JSON.
+
+Raw Data JSON:
+{json_data}
+"""
