@@ -1,7 +1,6 @@
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import List, Optional
-import os
 from pathlib import Path
 
 # Project root = backend/admin/app/core/ -> 4 levels up. Ensures .env is read

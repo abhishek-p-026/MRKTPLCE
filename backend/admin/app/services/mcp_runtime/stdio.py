@@ -10,11 +10,10 @@ import os
 import shlex
 import tempfile
 import time
-from typing import Any
 
-from mcp import ClientSession, StdioServerParameters
+from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp.client.streamable_http import streamable_http_client
+
 
 from app.core.crypto import cipher
 from app.models.mcp import MCPServer, MCPTransportType

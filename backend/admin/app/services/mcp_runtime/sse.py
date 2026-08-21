@@ -3,12 +3,11 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import httpx
-from typing import Any
 
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
 
-from app.models.mcp import MCPServer, MCPTransportType
+from app.models.mcp import MCPServer
 from app.models.provider_connection import ProviderConnection
 from app.services import provider_config
 

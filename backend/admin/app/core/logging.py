@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import logging.config
 import os
+import re
 import sys
 
 LOG_FORMAT = "%(levelname)-7s | %(name)s:%(lineno)d in %(funcName)s | %(message)s"
@@ -68,9 +69,34 @@ def setup_logging(force: bool = False, stream=None) -> None:
     for name in NOISY_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
 
-    # Suppress Docker healthcheck pings from uvicorn access logs.
-    # These fire every 10s and add zero diagnostic value.
-    logging.getLogger("uvicorn.access").addFilter(_HealthcheckFilter())
+    _install_noisy_request_filters()
+
+
+def _install_noisy_request_filters() -> None:
+    """Silence high-frequency HTTP requests from uvicorn's access logger.
+
+    Two noisy patterns would otherwise dominate the logs:
+    - Docker healthcheck pings (GET /) fire every 10s.
+    - Frontend chat-status polls (GET /api/v1/client/chat/{task_id}) fire every
+      ~2s while a chat task runs.
+
+    Filters are attached to BOTH the ``uvicorn.access`` logger and its handler(s)
+    so they survive any later logging re-configuration (uvicorn applies its own
+    log config before the app is imported, and a re-configured handler would
+    otherwise lose the logger-level filter). Idempotent — repeated calls (e.g.
+    ``force=True``) never stack duplicates.
+    """
+    targets = [logging.getLogger("uvicorn.access")]
+    targets.extend(logging.getLogger("uvicorn.access").handlers)
+    for logger in targets:
+        _add_once(logger, _HealthcheckFilter)
+        _add_once(logger, _ChatPollFilter)
+
+
+def _add_once(target, filter_cls: type[logging.Filter]) -> None:
+    """Add ``filter_cls()`` to ``target`` unless an instance is already present."""
+    if not any(isinstance(f, filter_cls) for f in target.filters):
+        target.addFilter(filter_cls())
 
 
 class _HealthcheckFilter(logging.Filter):
@@ -84,6 +110,15 @@ class _HealthcheckFilter(logging.Filter):
         return True
 
 
-def get_logger(name: str) -> logging.Logger:
-    """Return a project-configured logger for ``name``."""
-    return logging.getLogger(name)
+class _ChatPollFilter(logging.Filter):
+    """Drop uvicorn access log entries for chat task-status polls.
+
+    The frontend polls ``GET /api/v1/client/chat/{task_id}`` every ~2s while a
+    chat task runs; each poll is a 32-hex-char task id and adds zero signal."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        # uvicorn format: '... - "GET /api/v1/client/chat/<32 hex> HTTP/1.1" 200 OK'
+        if re.search(r'"GET /api/v1/client/chat/[0-9a-f]{32} HTTP/', msg):
+            return False
+        return True

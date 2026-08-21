@@ -79,17 +79,6 @@ async def _llm_chat(
     return content or ""
 
 
-def _extract_json(text: str) -> str:
-    """Pull the largest balanced {...} object out of arbitrary LLM output."""
-    if not text:
-        return ""
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end == -1 or end <= start:
-        return text
-    return text[start : end + 1]
-
-
 async def _llm_json(messages: list[dict[str, str]]) -> Any:
     """Ask the LLM for JSON; returns the parsed dict/list or {} on failure."""
     content = await _llm_chat(messages, json_mode=True)

@@ -6,7 +6,6 @@ catalog-driven and belongs with the catalog helpers.
 from __future__ import annotations
 
 import re
-from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession

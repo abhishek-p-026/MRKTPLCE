@@ -1,8 +1,8 @@
 """Parsing / normalization of raw LLM router output.
 
 Every LLM output shape seen in the wild is reduced to the single canonical
-``{mcp_id, mcp_name, tool_name, params}`` form (or a plain final answer). Pure
-functions — no I/O — so they are cheap to unit-test in isolation.
+``{mcp_id, mcp_name, tool_name, params}`` form (or None when no tool applies).
+Pure functions — no I/O — so they are cheap to unit-test in isolation.
 """
 from __future__ import annotations
 
@@ -152,71 +152,3 @@ def _coerce_params_to_schema(params: dict[str, Any], input_schema: dict | None) 
         if "string" in types and "array" not in types and "object" not in types:
             out[key] = json.dumps(value, ensure_ascii=False)
     return out
-
-
-def _format_dict_to_markdown(d: dict, indent: int = 0) -> str:
-    """Format a dictionary recursively into clean, beautiful, text-only Markdown."""
-    lines = []
-    for k, v in d.items():
-        if k in ("tool_call", "mcp_id", "mcp_name", "tool_name", "params", "status"):
-            continue
-        clean_k = k.replace("_", " ").title()
-        if isinstance(v, str):
-            lines.append(f"{'  ' * indent}**{clean_k}**: {v}")
-        elif isinstance(v, list):
-            lines.append(f"{'  ' * indent}**{clean_k}**:")
-            for item in v:
-                if isinstance(item, str):
-                    lines.append(f"{'  ' * (indent + 1)}- {item}")
-                elif isinstance(item, dict):
-                    inner = _format_dict_to_markdown(item, indent + 1)
-                    if inner:
-                        lines.append(inner)
-        elif isinstance(v, dict):
-            lines.append(f"{'  ' * indent}**{clean_k}**:")
-            inner = _format_dict_to_markdown(v, indent + 1)
-            if inner:
-                lines.append(inner)
-    return "\n".join(lines)
-
-
-def _extract_final_text(route: Any) -> str | None:
-    """Pull a plain-language final answer out of a router response that carried no
-    tool call. Gemini often returns a list with an ``answer``/``reason``/``text``
-    field instead of the requested top-level ``reason``."""
-    candidates: list[Any] = []
-    if isinstance(route, dict):
-        candidates.append(route)
-    elif isinstance(route, list):
-        candidates.extend(r for r in route if isinstance(r, dict))
-    
-    # 1. If we have a dictionary with multiple informational fields, format all of them recursively 
-    # to preserve the entire detailed response (definition, core principles, etc.) on screen.
-    for c in candidates:
-        if isinstance(c, dict) and c:
-            info_keys = [k for k in c.keys() if k not in ("tool_call", "mcp_id", "mcp_name", "tool_name", "params", "status")]
-            if len(info_keys) > 1:
-                formatted = _format_dict_to_markdown(c)
-                if formatted.strip():
-                    return formatted.strip()
-
-    # 2. Check preferred/common text keys first (prioritizing definitions and content over metadata)
-    for c in candidates:
-        for k in ("definition", "explanation", "description", "content", "reason", "answer", "text", "summary", "response", "reply", "message", "body", "result"):
-            v = c.get(k)
-            if isinstance(v, str) and v.strip():
-                return v.strip()
-                
-    # 3. Fallback: Search for the longest string value in the dict to capture detailed content instead of titles
-    for c in candidates:
-        best_val = ""
-        for k, v in c.items():
-            if isinstance(v, str) and len(v.strip()) > len(best_val):
-                best_val = v.strip()
-            elif isinstance(v, dict):
-                for sk, sv in v.items():
-                    if isinstance(sv, str) and len(sv.strip()) > len(best_val):
-                        best_val = sv.strip()
-        if best_val:
-            return best_val
-    return None

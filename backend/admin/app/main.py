@@ -4,7 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
 from app.core.logging import setup_logging
-from app.core.database import engine, engine_client, Base, AsyncSessionLocal, init_db
+from app.core.database import engine, engine_client, init_db
 from app.api.v1 import api_router
 from app.seed import seed_initial_data
 

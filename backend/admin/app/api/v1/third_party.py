@@ -17,10 +17,6 @@ def mask_key(key: str) -> str:
         return "********"
     return f"{key[:4]}****{key[-4:]}"
 
-def decrypt_api_key(api_obj: ThirdPartyAPI) -> str:
-    """Return the plaintext API key for an API entry (for internal use only)."""
-    return cipher.decrypt(api_obj.api_key_encrypted)
-
 @router.get("", response_model=List[ThirdPartyAPIResponse])
 async def list_third_party_apis(
     db: AsyncSession = Depends(get_db),

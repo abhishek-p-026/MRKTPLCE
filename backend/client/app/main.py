@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 
 import os
+import re
 import sys
 import time
 import logging
@@ -88,6 +89,12 @@ class RequestLogMiddleware(BaseHTTPMiddleware):
         # Silently pass through Docker healthcheck pings — they fire every 10s
         # and flood the logs with zero diagnostic value.
         if path == "/" and request.method == "GET":
+            return await call_next(request)
+        # Chat task status polls (GET /api/v1/client/chat/{task_id}) are fired by
+        # the frontend every ~2s while a task runs — logging one line per poll
+        # just floods the logs. Skip them entirely; the POST /chat line plus the
+        # task-done line carry the actual signal.
+        if request.method == "GET" and re.match(r"^/api/v1/client/chat/[0-9a-f]{32}$", path):
             return await call_next(request)
         body = b""
         if request.method in ("POST", "PUT", "PATCH"):

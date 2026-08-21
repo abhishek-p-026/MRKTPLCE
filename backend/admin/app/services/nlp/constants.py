@@ -16,6 +16,3 @@ _VERB_MAP = {
     "append": "patch", "new": "post", "add": "patch",
 }
 _NORM_NOISE = {"api", "a", "an", "the", "by", "for", "of", "to", "in", "on", "and", "with", "id"}
-
-# Excalidraw MCP tool that turns a drawn scene into a shareable URL.
-EXCALIDRAW_EXPORT_TOOL = "export_to_excalidraw"

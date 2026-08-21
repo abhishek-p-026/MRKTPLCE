@@ -1,5 +1,5 @@
-from typing import Dict, Any, Optional
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from typing import Dict, Any
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
