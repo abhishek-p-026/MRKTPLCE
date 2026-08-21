@@ -35,8 +35,9 @@ MESSAGES_DB_PATH = os.environ.get(
 
 is_docker = os.path.exists("/.dockerenv")
 default_bridge_host = "whatsapp_bridge" if is_docker else "localhost"
+client_id = os.environ.get("CLIENT_ID") or os.environ.get("client_id") or "1"
 WHATSAPP_API_BASE_URL = os.environ.get(
-    "WHATSAPP_API_BASE_URL", f"http://{default_bridge_host}:8080/api"
+    "WHATSAPP_API_BASE_URL", f"http://{default_bridge_host}:8080/api/sessions/{client_id}"
 )
 DEFAULT_COUNTRY_CODE = os.environ.get("DEFAULT_COUNTRY_CODE", "91")
 

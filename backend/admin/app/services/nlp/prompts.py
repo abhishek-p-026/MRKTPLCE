@@ -36,22 +36,21 @@ Rules:
 - WhatsApp recipient numbers MUST be full international format, digits only, with a country code
   (e.g. 919210594831 for an Indian number). NEVER send to a bare 10-digit number without its
   country code — add "91" yourself when the user gives a 10-digit Indian mobile number.
-- Use the EXACT tool names from the manifest — do NOT invent REST-style names. For the Notion
-  (notionApi) integration the real names are short operation names: API-post-search (search pages),
-  API-patch-block-children (append content to a page), API-get-block-children (read a page's
-  content), API-post-page (create a page). Never emit API-patch-blocks-block_id-children or
-  API-post-pages — use the exact names listed.
+- Use the EXACT tool names from the manifest — do NOT invent names. For the Notion
+  (notionApi) integration, the real names are:
+  * notion-search (searches pages and databases)
+  * notion-create-pages (creates a new page)
+  * notion-update-page (updates page properties or blocks)
+  Never emit API-post-page or notion_create_page — use the exact names listed in the manifest.
 - Notion saves — DEFAULT to the latest page, never ask which:
   * If the user asks to SAVE/WRITE/ADD content to Notion but does NOT name a specific page, call
-    API-post-search with sort {"direction":"descending","timestamp":"last_edited_time"}, then append
-    the content to the FIRST (most recently edited) result's page id using API-patch-block-children.
+    notion-search with a query, then append the content to the FIRST (most recently edited) result's page id using notion-update-page.
     Do NOT ask the user which page — just save to the latest one and tell them the page title you used.
   * Only ask for a page name if the user's request is ambiguous about WHICH existing page AND no
     recent page is an obvious fit.
-  * To append text, build a paragraph block under "children":
-    {"object":"block","type":"paragraph","paragraph":{"rich_text":[{"type":"text","text":{"content":"..."}}]}}.
+  * To append text, use notion-update-page with properties or children blocks.
 - Notion new pages — CREATE and return the URL:
-  * If the user asks to CREATE a new page, use API-post-page (parent it under the page they name, or
+  * If the user asks to CREATE a new page, use notion-create-pages (parent it under the page they name, or
     under the first search result if none is named). The create result returns the new page's id.
   * In your final reply, include the page's URL so the user can open it:
     https://www.notion.so/<page_id-with-dashes-removed> (strip the dashes from the id, or use the
