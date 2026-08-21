@@ -1121,7 +1121,7 @@
               </div>
               <div class="text-[10px] text-slate-400">Access Endpoint:</div>
               <div class="text-[10px] font-mono text-blue-400 bg-blue-500/10 p-1.5 rounded-lg border border-blue-500/20 break-all select-all">
-                http://localhost:8001/api/v1/client/
+                {window.location.protocol}//{window.location.hostname}:8001/api/v1/client/
               </div>
             </div>
 

@@ -1,6 +1,6 @@
 """Persistent chat history for the client gateway (data plane).
 
-The NLP chat *task* registry in ``backend/client/app/services/chat_tasks.py`` is
+The NLP chat *task* registry in ``backend/admin/app/services/chat_tasks.py`` is
 in-memory and short-lived (600 s TTL, wiped on restart). This module is the
 durable record: every user / assistant / error message is stored per client
 credential on ``agent_client.db`` (``chat_threads`` + ``chat_messages``), so a

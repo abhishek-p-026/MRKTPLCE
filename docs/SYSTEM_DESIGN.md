@@ -980,16 +980,28 @@ MRKTPLCE/
 │   │       ├── core/          # config, crypto, database, security, logging
 │   │       ├── models/        # SQLAlchemy models (incl. ChatThread/ChatMessage)
 │   │       ├── schemas/       # Pydantic schemas
-│   │       ├── api/v1/        # API routers
-│   │       ├── services/      # runtime, providers, chat, chat_history, access
+│   │       ├── api/v1/        # API routers (incl. client_gateway + providers)
+│   │       ├── services/      # runtime (mcp_runtime/ package), providers, chat(shim), chat_history,
+│   │       │   │              #   chat_tasks (in-memory task registry), access
+│   │       │   └── nlp/       # planner, prompts, llm_client, manifest, routing,
+│   │       │                   #   tool_executor, diagram (nlp_chat lives here)
+│   │       │   └── mcp_runtime/  # stdio, sse, pool, catalog (MCP session runtime)
 │   │       ├── seed.py
 │   │       └── registry.py
 │   │
 │   └── client/
 │       └── app/
-│           ├── main.py        # gateway + chat history endpoints (/chat/threads, /chat/history)
-│           └── services/
-│               └── chat_tasks.py
+│           ├── main.py        # slim entrypoint: lifespan, CORS, middleware,
+│           │                  #   includes gateway.v1 + shared providers router
+│           └── gateway/v1/    # client-owned modular routers
+│               ├── __init__.py
+│               ├── helpers.py # shared whatsapp/provider helpers
+│               ├── auth.py    # /client/auth/verify
+│               ├── services.py# /client/services + /{slug}/call
+│               ├── mcps.py    # /client/mcps list + connect/disconnect/discover/call
+│               ├── whatsapp.py# /client/mcps/{id}/whatsapp/{link,qr,status,unlink}
+│               ├── tools.py   # /client/tools + /{slug}/execute
+│               └── chat.py    # /client/chat + /threads + /history + /{task_id}
 │
 ├── frontend/
 │   ├── admin/                  # Svelte admin UI

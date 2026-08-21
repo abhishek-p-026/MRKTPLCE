@@ -30,6 +30,8 @@ services:
     volumes:
       - ./backend:/app/backend
       - ./mcp-servers:/mcp-servers
+      - ./workspace:/workspace
+      - ${HOME:-~}:${HOME:-/root}
       - /var/run/docker.sock:/var/run/docker.sock
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -104,6 +106,8 @@ services:
     volumes:
       - ./backend:/app/backend
       - ./mcp-servers:/mcp-servers
+      - ./workspace:/workspace
+      - ${HOME:-~}:${HOME:-/root}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

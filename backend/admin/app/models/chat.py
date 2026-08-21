@@ -33,7 +33,7 @@ class ChatMessage(Base):
     """A single persisted message (user / assistant / error) in a chat thread.
 
     Durable counterpart to the in-memory task registry in
-    ``backend/client/app/services/chat_tasks.py``, which only keeps a task for
+    ``backend/admin/app/services/chat_tasks.py``, which only keeps a task for
     600 seconds and is wiped on restart. ``tool_calls`` / ``tool_results`` keep
     the trace of what the assistant invoked so history can be replayed.
     """

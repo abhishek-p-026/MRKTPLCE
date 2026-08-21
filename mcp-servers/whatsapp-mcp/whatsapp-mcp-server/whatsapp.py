@@ -11,7 +11,13 @@ import json
 import audio
 
 try:
-    sys.path.insert(0, "/app/backend/admin")
+    from pathlib import Path
+    repo_root = Path(__file__).resolve().parents[3]
+    admin_path = repo_root / "backend" / "admin"
+    if admin_path.is_dir():
+        sys.path.insert(0, str(admin_path))
+    else:
+        sys.path.insert(0, "/app/backend/admin")
     from app.core.logging import setup_logging
     setup_logging(stream=sys.stderr)  # stderr: stdout carries the MCP JSON-RPC protocol
 except Exception:  # noqa: BLE001 - run standalone without the shared logging module
@@ -26,7 +32,12 @@ MESSAGES_DB_PATH = os.environ.get(
     "WHATSAPP_STORE_DIR",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store'),
 ) + "/messages.db"
-WHATSAPP_API_BASE_URL = os.environ.get("WHATSAPP_API_BASE_URL", "http://localhost:8080/api")
+
+is_docker = os.path.exists("/.dockerenv")
+default_bridge_host = "whatsapp_bridge" if is_docker else "localhost"
+WHATSAPP_API_BASE_URL = os.environ.get(
+    "WHATSAPP_API_BASE_URL", f"http://{default_bridge_host}:8080/api"
+)
 DEFAULT_COUNTRY_CODE = os.environ.get("DEFAULT_COUNTRY_CODE", "91")
 
 def normalize_recipient(recipient: str) -> str:

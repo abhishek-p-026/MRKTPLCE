@@ -1,5 +1,5 @@
 <script>
-  import { Plus, Cpu, Activity, Trash2, Server, ShieldCheck } from '@lucide/svelte';
+  import { Plus, Cpu, Activity, Trash2, Server, ShieldCheck, Edit } from '@lucide/svelte';
   import Modal from './Modal.svelte';
 
   export let mcps = [];
@@ -7,6 +7,7 @@
   export let onRefresh = () => {};
 
   let isModalOpen = false;
+  let editingMcpId = null;
   let formName = "";
   let formDesc = "";
   let formTransport = "websocket";
@@ -76,6 +77,7 @@
   }
 
   function openCreateModal() {
+    editingMcpId = null;
     formName = "";
     formDesc = "";
     formTransport = "websocket";
@@ -95,6 +97,83 @@
     lastPastedEnv = null;
     derivedOAuthEnv = {};
     showAdvancedAuth = false;
+    discoverResult = null;
+    errorMsg = "";
+    isModalOpen = true;
+  }
+
+  function openEditModal(m) {
+    editingMcpId = m.id;
+    formName = m.name;
+    formDesc = m.description || "";
+    formTransport = m.transport_type;
+    formUrlOrCmd = m.server_url_or_cmd || "";
+    formStatus = m.status || "active";
+    formEnvVarsJson = JSON.stringify(m.env_vars || {}, null, 2);
+    
+    const cfg = m.config || {};
+    formAuthType = cfg.auth_scheme || "none";
+    const auth = cfg.auth || {};
+    formHeaderName = auth.header_name || "Authorization";
+    formHeaderPrefix = auth.header_prefix ?? "Bearer ";
+    formAuthorizeUrl = auth.authorize_url || "";
+    formTokenUrl = auth.token_url || "";
+    formScope = auth.scope || "";
+    
+    credFields = (cfg.credentials_fields || []).map(f => ({
+      name: f.name,
+      label: f.label || f.name,
+      type: f.type || "text",
+      secret: !!f.secret,
+      env: f.env || ""
+    }));
+    
+    derivedOAuthEnv = {};
+    if (cfg.auth_scheme === "oauth2_auth_code") {
+      for (const k of ["refresh_token_env", "access_token_env", "realm_id_env", "token_store_env", "keys_file_field", "tokens_file", "refresh_expires_in_field", "extra_authorize_params"]) {
+        if (auth[k] !== undefined) derivedOAuthEnv[k] = auth[k];
+      }
+    }
+    
+    // Dynamically reconstruct and populate the "Paste the server's MCP config JSON" text area!
+    try {
+      const reconstructed = {};
+      if (m.transport_type === "stdio") {
+        // Use a space-split with quote preservation for command/args
+        const cmdParts = m.server_url_or_cmd.trim().match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [];
+        if (cmdParts.length > 0) {
+          reconstructed.command = cmdParts[0].replace(/^["']|["']$/g, "");
+          reconstructed.args = cmdParts.slice(1).map(p => p.replace(/^["']|["']$/g, ""));
+        } else {
+          reconstructed.command = "";
+          reconstructed.args = [];
+        }
+        
+        reconstructed.env = { ...(m.env_vars || {}) };
+        for (const f of (cfg.credentials_fields || [])) {
+          if (f.env) {
+            reconstructed.env[f.env] = `your_${f.name}_placeholder`;
+          }
+        }
+      } else {
+        reconstructed.url = m.server_url_or_cmd;
+        reconstructed.type = m.transport_type;
+      }
+      
+      if (cfg.credentials_fields && cfg.credentials_fields.length > 0) {
+        reconstructed.credentials_fields = cfg.credentials_fields;
+      }
+      
+      mcpJsonInput = JSON.stringify(reconstructed, null, 2);
+      mcpJsonApplied = "Current configuration reconstructed as JSON.";
+    } catch (e) {
+      mcpJsonInput = "";
+      mcpJsonApplied = "";
+    }
+    
+    mcpJsonError = "";
+    lastPastedEnv = null;
+    showAdvancedAuth = (formAuthType !== "none");
     discoverResult = null;
     errorMsg = "";
     isModalOpen = true;
@@ -552,8 +631,12 @@
         status: formStatus,
       };
 
-      const res = await fetch('/api/v1/mcps', {
-        method: 'POST',
+      const url = editingMcpId ? `/api/v1/mcps/${editingMcpId}` : '/api/v1/mcps';
+      const method = editingMcpId ? 'PUT' : 'POST';
+      const errorLabel = editingMcpId ? "Failed to save MCP server" : "Failed to add MCP server";
+
+      const res = await fetch(url, {
+        method,
         headers: {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
@@ -563,7 +646,7 @@
 
       if (!res.ok) {
         const data = await res.json();
-        throw new Error(data.detail || "Failed to add MCP server");
+        throw new Error(data.detail || errorLabel);
       }
 
       isModalOpen = false;
@@ -679,20 +762,30 @@
             </span>
           {/if}
 
-          <button
-            on:click={() => handleDelete(m.id)}
-            class="p-1.5 text-slate-400 hover:text-rose-400 hover:bg-slate-800 rounded-lg transition-colors"
-          >
-            <Trash2 class="w-4 h-4" />
-          </button>
+          <div class="flex items-center gap-1">
+            <button
+              on:click={() => openEditModal(m)}
+              class="p-1.5 text-slate-400 hover:text-purple-400 hover:bg-slate-800 rounded-lg transition-colors"
+              title="Edit MCP configuration"
+            >
+              <Edit class="w-4 h-4" />
+            </button>
+            <button
+              on:click={() => handleDelete(m.id)}
+              class="p-1.5 text-slate-400 hover:text-rose-400 hover:bg-slate-800 rounded-lg transition-colors"
+              title="Delete MCP server"
+            >
+              <Trash2 class="w-4 h-4" />
+            </button>
+          </div>
         </div>
       </div>
     {/each}
   </div>
 </div>
 
-<!-- Add MCP Modal -->
-<Modal isOpen={isModalOpen} title="Add MCP Server" onClose={() => isModalOpen = false}>
+<!-- Add/Edit MCP Modal -->
+<Modal isOpen={isModalOpen} title={editingMcpId ? "Edit MCP Server" : "Add MCP Server"} onClose={() => isModalOpen = false}>
   {#if errorMsg}
     <div class="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl text-rose-400 text-sm">
       {errorMsg}
@@ -1007,7 +1100,7 @@
       disabled={loading}
       class="px-5 py-2 bg-purple-600 hover:bg-purple-500 text-white text-sm font-semibold rounded-xl shadow-lg disabled:opacity-50"
     >
-      {loading ? "Saving..." : "Add Server"}
+      {loading ? "Saving..." : (editingMcpId ? "Save Changes" : "Add Server")}
     </button>
   </div>
 </Modal>
