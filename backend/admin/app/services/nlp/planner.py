@@ -81,7 +81,7 @@ async def nlp_chat(
     tool_call = _normalize_tool_call(route)
     if not tool_call or not tool_call.get("tool_name"):
         return {
-            "reply": "No matching tool was found for that request.",
+            "reply": route.get("message") or "No matching tool was found for that request.",
             "tool_calls": [],
             "tool_results": [],
             "tool_call": None,
