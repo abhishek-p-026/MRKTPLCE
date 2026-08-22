@@ -47,4 +47,5 @@ class ChatMessage(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     tool_calls: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
     tool_results: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
+    suggested_connection: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

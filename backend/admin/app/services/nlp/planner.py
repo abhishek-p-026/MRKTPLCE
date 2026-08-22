@@ -19,11 +19,11 @@ from app.models.client_credential import ClientCredential
 from app.services.nlp.llm_client import ChatError, _llm_json
 from app.services.nlp.manifest import (
     _build_manifest,
-    _load_active_mcps,
+    _load_active_mcps_partitioned,
     _resolve_tool_name,
     _tool_catalog_for,
 )
-from app.services.nlp.prompts import SYSTEM_PROMPT
+from app.services.nlp.prompts import render_system_prompt
 from app.services.nlp.routing import _coerce_params_to_schema, _normalize_tool_call
 from app.services.nlp.tool_executor import _execute_tool
 
@@ -46,9 +46,11 @@ async def nlp_chat(
     data-plane session (ProviderConnection reads + token refresh). They are
     passed through to the helpers that touch each plane.
     """
-    mcps = await _load_active_mcps(db, client_db, cred)
+    partitioned_mcps = await _load_active_mcps_partitioned(db, client_db, cred, query=message)
+    mcps = partitioned_mcps["connected"]
+    
     manifest = _build_manifest(mcps)
-    if not manifest:
+    if not manifest and not partitioned_mcps["unconnected"]:
         return {
             "reply": "No active MCP integrations are available to answer that. Ask your admin to activate a provider.",
             "tool_calls": [],
@@ -57,10 +59,13 @@ async def nlp_chat(
             "tool_result": None,
         }
 
-    manifest_blob = "Available integrations:\n" + json.dumps(manifest, ensure_ascii=False)
+    manifest_blob = json.dumps(manifest, ensure_ascii=False)
+    unconnected_str = "\n".join([f"- {m.name} (Provider: {m.provider}): {m.description or 'No description'}" for m in partitioned_mcps["unconnected"]])
+    
+    system_prompt = render_system_prompt(manifest_blob, unconnected_str)
+    
     route_msgs = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "system", "content": manifest_blob},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": message},
     ]
 
@@ -81,11 +86,12 @@ async def nlp_chat(
     tool_call = _normalize_tool_call(route)
     if not tool_call or not tool_call.get("tool_name"):
         return {
-            "reply": route.get("message") or "No matching tool was found for that request.",
+            "reply": route.get("reason") or route.get("message") or route.get("description") or "No matching tool was found for that request.",
             "tool_calls": [],
             "tool_results": [],
             "tool_call": None,
             "tool_result": None,
+            "suggested_connection": route.get("suggested_connection"),
         }
 
     # Resolve the target MCP server (router may give mcp_id, mcp_name, or only a
@@ -113,12 +119,14 @@ async def nlp_chat(
                 None,
             ) or candidates[0]
     if not mcp:
+        fallback_msg = route.get("reason") or route.get("message") or route.get("description") or "No matching tool was found for that request."
         return {
-            "reply": "No matching tool was found for that request.",
+            "reply": fallback_msg,
             "tool_calls": [],
             "tool_results": [],
             "tool_call": None,
             "tool_result": None,
+            "suggested_connection": route.get("suggested_connection"),
         }
     if not mcp_id:
         mcp_id = mcp.id

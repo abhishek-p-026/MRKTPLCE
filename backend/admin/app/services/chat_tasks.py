@@ -34,6 +34,7 @@ class ChatTask:
         self.tool_results: list[str] | None = None
         self.tool_call: dict[str, Any] | None = None
         self.tool_result: str | None = None
+        self.suggested_connection: str | None = None
         self.error: str | None = None
         self.created_at = time.time()
         self.updated_at = time.time()
@@ -47,9 +48,9 @@ class ChatTask:
             "tool_results": self.tool_results,
             "tool_call": self.tool_call,
             "tool_result": self.tool_result,
+            "suggested_connection": self.suggested_connection,
             "error": self.error,
         }
-
 
 def _cleanup(now: float) -> None:
     dead = [tid for tid, t in _TASKS.items() if now - t.updated_at > _TTL]
@@ -80,6 +81,7 @@ async def _execute(task: ChatTask, coro: Awaitable[dict[str, Any]]) -> None:
         task.tool_results = result.get("tool_results")
         task.tool_call = result.get("tool_call")
         task.tool_result = result.get("tool_result")
+        task.suggested_connection = result.get("suggested_connection")
         logger.info("chat task %s done", task.task_id)
     except Exception as e:  # noqa: BLE001
         task.status = "error"

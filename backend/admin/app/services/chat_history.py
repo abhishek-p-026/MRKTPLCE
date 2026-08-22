@@ -74,6 +74,7 @@ async def add_message(
     content: str,
     tool_calls: list | None = None,
     tool_results: list | None = None,
+    suggested_connection: str | None = None,
 ) -> ChatMessage:
     """Persist one message and bump the thread's last-activity timestamp.
 
@@ -89,6 +90,7 @@ async def add_message(
         content=content or "",
         tool_calls=tool_calls or [],
         tool_results=tool_results or [],
+        suggested_connection=suggested_connection,
     )
     client_db.add(message)
 
@@ -186,6 +188,7 @@ async def list_messages(
             "content": message.content,
             "tool_calls": message.tool_calls,
             "tool_results": message.tool_results,
+            "suggested_connection": message.suggested_connection,
             "created_at": _iso(message.created_at),
         }
         for message in messages

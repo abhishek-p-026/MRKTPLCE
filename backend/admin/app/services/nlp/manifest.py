@@ -16,18 +16,49 @@ from app.services import provider_config
 from app.services.nlp.constants import _NORM_NOISE, _VERB_MAP
 
 
-async def _load_active_mcps(
-    db: AsyncSession, client_db: AsyncSession, cred: ClientCredential
-) -> list[MCPServer]:
+def _score_mcp(mcp: MCPServer, query_tokens: set[str]) -> int:
+    score = 0
+    text_corpus = f"{mcp.name} {mcp.provider} {mcp.description}".lower()
+    for t in _tool_catalog_for(mcp):
+        text_corpus += f" {t.get('name', '')} {t.get('description', '')}".lower()
+    
+    for token in query_tokens:
+        if token in text_corpus:
+            score += 1
+    return score
+
+
+async def _load_active_mcps_partitioned(
+    db: AsyncSession, client_db: AsyncSession, cred: ClientCredential, query: str = ""
+) -> dict[str, list[MCPServer]]:
+    """Load active MCPs, filter by relevance, and partition by client access status."""
     # MCPServer is control-plane → db (agent_admin.db); ClientMCPAccess is
     # data-plane → client_db (agent_client.db).
     result = await db.execute(select(MCPServer).where(MCPServer.status == "active"))
     mcps = list(result.scalars().all())
+    
+    if query:
+        query_tokens = set(re.findall(r'\w+', query.lower()))
+        query_tokens = {t for t in query_tokens if len(t) > 2}
+        
+        scored_mcps = [(mcp, _score_mcp(mcp, query_tokens)) for mcp in mcps]
+        scored_mcps.sort(key=lambda x: x[1], reverse=True)
+        
+        # Take top 5 scoring > 0
+        top_mcps = [m for m, score in scored_mcps[:5] if score > 0]
+        if top_mcps:
+            mcps = top_mcps
+
     from app.services import client_mcp_access
-    return [
-        m for m in mcps
-        if await client_mcp_access.get_mcp_access(client_db, cred.id, m.id)
-    ]
+    
+    connected = []
+    unconnected = []
+    for m in mcps:
+        if await client_mcp_access.get_mcp_access(client_db, cred.id, m.id):
+            connected.append(m)
+        else:
+            unconnected.append(m)
+    return {"connected": connected, "unconnected": unconnected}
 
 
 def _tool_catalog_for(mcp: MCPServer) -> list[dict]:

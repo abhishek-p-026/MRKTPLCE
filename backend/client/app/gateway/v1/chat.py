@@ -66,6 +66,7 @@ async def nlp_chat_endpoint(
                 result.get("reply") or "",
                 tool_calls=result.get("tool_calls"),
                 tool_results=result.get("tool_results"),
+                suggested_connection=result.get("suggested_connection"),
             )
             return result
 

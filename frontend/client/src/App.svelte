@@ -199,7 +199,8 @@
         text: m.content,
         tool_calls: m.tool_calls || [],
         tool_call: (m.tool_calls && m.tool_calls[0]) || null,
-        tool_result: (m.tool_results && m.tool_results.length) ? JSON.stringify(m.tool_results) : null
+        tool_result: (m.tool_results && m.tool_results.length) ? JSON.stringify(m.tool_results) : null,
+        suggested_connection: m.suggested_connection || null
       }));
       scrollChat();
     } catch (err) {
@@ -226,6 +227,14 @@
       }
     } catch (err) {
       chatError = err.message;
+    }
+  }
+
+  function handleConnectSuggestion(providerId) {
+    if (!providerId) return;
+    const mcp = mcpsList.find(m => m.provider === providerId || (m.name || '').toLowerCase() === providerId.toLowerCase());
+    if (mcp) {
+      openPlayground(mcp, 'mcp');
     }
   }
 
@@ -362,7 +371,8 @@
         text: result.reply || 'No response.',
         tool_calls: result.tool_calls || (result.tool_call ? [result.tool_call] : []),
         tool_call: result.tool_call || null,
-        tool_result: result.tool_result || null
+        tool_result: result.tool_result || null,
+        suggested_connection: result.suggested_connection || null
       }];
     } catch (err) {
       chatError = err.message;
@@ -824,6 +834,7 @@
               {chatError}
               bind:chatScrollEl
               {sendChatMessage}
+              {handleConnectSuggestion}
             />
           </div>
         {:else if activeTab === 'mcps'}

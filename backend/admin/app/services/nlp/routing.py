@@ -102,6 +102,10 @@ def _normalize_tool_call(route: Any) -> dict | None:
     - [{"call":{"mcp_id":7,"tool_name":"read_me","tool_params":{}}}]    (dict call)
     - [{"call":{"integration":"Excalidraw","tool":"read_me","args":{}}}] (integration/tool)
     """
+    if isinstance(route, dict) and route.get("tool_call") is None and "tool_call" in route:
+        # The LLM correctly followed the prompt instructions to return {"tool_call": null, "reason": "..."}
+        return None
+
     items: list[dict] = []
     if isinstance(route, dict):
         raw = route.get("tool_call")

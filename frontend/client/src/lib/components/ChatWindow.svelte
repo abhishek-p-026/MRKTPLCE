@@ -7,6 +7,7 @@
   export let chatError = '';
   export let chatScrollEl = null;
   export let sendChatMessage = () => {};
+  export let handleConnectSuggestion = () => {};
 </script>
 
 <div class="flex-1 flex flex-col min-h-0 w-full h-full">
@@ -49,6 +50,16 @@
           <div class="flex {msg.role === 'user' ? 'justify-end' : 'justify-start'}">
             <div class="max-w-[85%] rounded-2xl px-4 py-3 text-sm shadow-md {msg.role === 'user' ? 'bg-blue-600 text-white rounded-br-xs' : 'bg-slate-900/40 border border-slate-800/80 backdrop-blur-md text-slate-200 rounded-bl-xs'}">
               <div class="whitespace-pre-wrap break-words leading-relaxed">{msg.text}</div>
+              {#if msg.suggested_connection}
+                <div class="mt-3">
+                  <button 
+                    on:click={() => handleConnectSuggestion(msg.suggested_connection)}
+                    class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold rounded-lg shadow-md transition-all cursor-pointer"
+                  >
+                    Connect {msg.suggested_connection}
+                  </button>
+                </div>
+              {/if}
               {#if msg.tool_calls && msg.tool_calls.length}
                 <div class="mt-2.5 pt-2 border-t border-slate-800/60 space-y-1">
                   {#each msg.tool_calls as tc, i}
