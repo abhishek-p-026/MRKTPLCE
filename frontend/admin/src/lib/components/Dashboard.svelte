@@ -55,7 +55,7 @@
   <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
     <!-- Users Card -->
     <div 
-      on:click={() => onNavigate('users')}
+      role="button" tabindex="0" on:keydown={(e) => e.key === "Enter" && onNavigate("users")} on:click={() => onNavigate('users')}
       class="group cursor-pointer bg-slate-900/70 border border-slate-800 hover:border-indigo-500/50 p-5 rounded-2xl transition-all duration-200 hover:shadow-xl hover:shadow-indigo-500/5 hover:-translate-y-0.5"
     >
       <div class="flex items-center justify-between">
@@ -72,7 +72,7 @@
 
     <!-- MCP Servers Card -->
     <div 
-      on:click={() => onNavigate('mcps')}
+      role="button" tabindex="0" on:keydown={(e) => e.key === "Enter" && onNavigate("mcps")} on:click={() => onNavigate('mcps')}
       class="group cursor-pointer bg-slate-900/70 border border-slate-800 hover:border-purple-500/50 p-5 rounded-2xl transition-all duration-200 hover:shadow-xl hover:shadow-purple-500/5 hover:-translate-y-0.5"
     >
       <div class="flex items-center justify-between">
@@ -89,7 +89,7 @@
 
     <!-- Client Credentials Card -->
     <div 
-      on:click={() => onNavigate('credentials')}
+      role="button" tabindex="0" on:keydown={(e) => e.key === "Enter" && onNavigate("credentials")} on:click={() => onNavigate('credentials')}
       class="group cursor-pointer bg-slate-900/70 border border-slate-800 hover:border-blue-500/50 p-5 rounded-2xl transition-all duration-200 hover:shadow-xl hover:shadow-blue-500/5 hover:-translate-y-0.5"
     >
       <div class="flex items-center justify-between">

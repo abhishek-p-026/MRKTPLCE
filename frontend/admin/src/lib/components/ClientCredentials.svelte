@@ -193,8 +193,8 @@
   <div class="space-y-4">
     {#if !generatedRawKey}
       <div>
-        <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Client / App Name</label>
-        <input 
+        <label for="cred-client-name" class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Client / App Name</label>
+        <input id="cred-client-name"
           type="text" 
           bind:value={formClientName}
           placeholder="e.g. Agent Client App #1"

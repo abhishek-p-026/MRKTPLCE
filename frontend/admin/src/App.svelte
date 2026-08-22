@@ -149,8 +149,8 @@
 
       <form on:submit|preventDefault={handleLogin} class="space-y-4">
         <div>
-          <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Email</label>
-          <input 
+          <label for="login-email" class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Email</label>
+          <input id="login-email"
             type="email" 
             bind:value={loginEmail}
             required
@@ -159,8 +159,8 @@
         </div>
 
         <div>
-          <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Password</label>
-          <input 
+          <label for="login-password" class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Password</label>
+          <input id="login-password"
             type="password" 
             bind:value={loginPassword}
             required

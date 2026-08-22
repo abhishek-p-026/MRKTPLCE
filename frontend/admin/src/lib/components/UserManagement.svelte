@@ -194,8 +194,8 @@
 
   <div class="space-y-4">
     <div>
-      <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Full Name</label>
-      <input 
+      <label for="user-fullname" class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Full Name</label>
+      <input id="user-fullname"
         type="text" 
         bind:value={formName}
         placeholder="e.g. Sarah Connor"
@@ -204,8 +204,8 @@
     </div>
 
     <div>
-      <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Email Address</label>
-      <input 
+      <label for="user-email" class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Email Address</label>
+      <input id="user-email"
         type="email" 
         bind:value={formEmail}
         placeholder="user@mrktplc.com"
@@ -214,10 +214,10 @@
     </div>
 
     <div>
-      <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">
+      <label for="user-password" class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">
         {editingUser ? "New Password (leave blank to keep existing)" : "Password"}
       </label>
-      <input 
+      <input id="user-password"
         type="password" 
         bind:value={formPassword}
         placeholder="••••••••"
@@ -227,8 +227,8 @@
 
     <div class="grid grid-cols-2 gap-4">
       <div>
-        <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Role</label>
-        <select 
+        <label for="user-role" class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Role</label>
+        <select id="user-role"
           bind:value={formRole}
           class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-indigo-500"
         >
@@ -239,8 +239,8 @@
       </div>
 
       <div>
-        <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Status</label>
-        <select 
+        <label for="user-status" class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Status</label>
+        <select id="user-status"
           bind:value={formActive}
           class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-indigo-500"
         >
