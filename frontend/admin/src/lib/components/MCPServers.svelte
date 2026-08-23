@@ -1,256 +1,348 @@
 <script>
-  import { Plus, Cpu, Activity, Trash2, Server } from '@lucide/svelte';
-  import Modal from './Modal.svelte';
+  import { Plus, Cpu } from '@lucide/svelte';
+  import MCPServerGrid from './mcp/MCPServerGrid.svelte';
+  import MCPServerModal from './mcp/MCPServerModal.svelte';
+  import {
+    OAUTH_BASE_FIELDS,
+    slugify,
+    shellQuote,
+    splitEnvIntoSharedAndCredentials,
+    applyKnownOAuthDefaults
+  } from '../utils/mcpParser.js';
 
   export let mcps = [];
   export let token = "";
   export let onRefresh = () => {};
 
   let isModalOpen = false;
+  let editingMcpId = null;
   let formName = "";
   let formDesc = "";
-  let formTransport = "stdio";
+  let formTransport = "websocket";
   let formUrlOrCmd = "";
-  let formProvider = "";
-  let formEnvVarsJson = '{"PATH": "/usr/bin"}';
-  let formCapsJson = '{"tools": []}';
+  let formStatus = "active";
   let errorMsg = "";
   let loading = false;
   let pingResults = {};
-  let unlinkState = {}; // {mcpId: {busy, done, error, message}}
-  $: isWhatsAppBridge = (m) => (m.server_url_or_cmd || '').includes('whatsapp-mcp');
 
-  // --- Structured provider-config form state (platform_internal only) ---
-  let formAuthScheme = "none";
-  // oauth2 auth fields
+  let formAuthType = "none";
+  let formHeaderName = "Authorization";
+  let formHeaderPrefix = "Bearer ";
+  let credFields = [];
+  let formEnvVarsJson = "{}";
   let formAuthorizeUrl = "";
   let formTokenUrl = "";
-  let formRevokeUrl = "";
   let formScope = "";
-  let formRefresh = true;
-  let formTokenRotates = false;
-  let formAuthStyle = "http_basic";
-  let formRefreshExpiresInField = "x_refresh_token_expires_in";
-  let formRedirectUri = "";
-  let formExtraQuery = []; // [{k, v}]
-  let formExtraAuthorizeParams = []; // [{k, v}] — merged into the authorize URL
-  let formRetryOn401 = true;
-  // api_key auth fields
-  let formHeaderName = "X-API-Key";
-  let formHeaderPrefix = "";
-  let formCredentialField = "";
-  // credential fields
-  let credFields = []; // [{name, label, type, secret}]
-  // environments
-  let environments = []; // [{name, base_url}]
-  let defaultEnvironment = "";
-  let realmIdSource = "none";
-  // tools
-  let tools = []; // [{name, description, method, path, query:[{k,v}], body, headers:[{k,v}], input_schema}]
+  let formOrchestrationMetadata = "{}";
 
-  // Preset loader
-  let presetNames = [];
-  let selectedPreset = "";
-  let loadingPresets = false;
+  let mcpJsonInput = "";
+  let mcpJsonError = "";
+  let mcpJsonApplied = "";
+  let lastPastedEnv = null;
+  let derivedOAuthEnv = {};
+  let showAdvancedAuth = false;
+  let discovering = false;
+  let discoverResult = null;
 
-  $: isPlatformInternal = formTransport === "platform_internal";
-  $: configName = (() => {
-    // best-effort display name from current form state
-    return formName;
-  })();
+  function onAuthTypeChange() {
+    if (lastPastedEnv) {
+      applyEnvDerivation();
+      return;
+    }
+    if (formAuthType === "oauth2_auth_code") {
+      const existing = new Set(credFields.map(f => f.name));
+      credFields = [...OAUTH_BASE_FIELDS.filter(f => !existing.has(f.name)), ...credFields];
+      formHeaderPrefix = "Bearer ";
+      formHeaderName = "Authorization";
+    }
+  }
+
+  function applyEnvDerivation() {
+    if (!lastPastedEnv) return;
+    const { shared, creds, oauthEnv } = splitEnvIntoSharedAndCredentials(
+      lastPastedEnv, { oauth: formAuthType === "oauth2_auth_code" }
+    );
+    formEnvVarsJson = JSON.stringify(shared, null, 2);
+    credFields = creds;
+    derivedOAuthEnv = oauthEnv;
+  }
+
+  function onTransportChange() {
+    discoverResult = null;
+  }
 
   function openCreateModal() {
+    editingMcpId = null;
     formName = "";
     formDesc = "";
-    formTransport = "stdio";
+    formTransport = "websocket";
     formUrlOrCmd = "";
-    formProvider = "";
-    formEnvVarsJson = '{}';
-    formCapsJson = '{"tools": []}';
+    formStatus = "active";
+    formAuthType = "none";
+    formHeaderName = "Authorization";
+    formHeaderPrefix = "Bearer ";
+    formAuthorizeUrl = "";
+    formTokenUrl = "";
+    formScope = "";
+    formOrchestrationMetadata = "{}";
+    credFields = [];
+    formEnvVarsJson = "{}";
+    mcpJsonInput = "";
+    mcpJsonError = "";
+    mcpJsonApplied = "";
+    lastPastedEnv = null;
+    derivedOAuthEnv = {};
+    showAdvancedAuth = false;
+    discoverResult = null;
     errorMsg = "";
-    resetProviderForm();
     isModalOpen = true;
   }
 
-  function resetProviderForm() {
-    formAuthScheme = "none";
-    formAuthorizeUrl = "";
-    formTokenUrl = "";
-    formRevokeUrl = "";
-    formScope = "";
-    formRefresh = true;
-    formTokenRotates = false;
-    formAuthStyle = "http_basic";
-    formRefreshExpiresInField = "x_refresh_token_expires_in";
-    formRedirectUri = "";
-    formExtraQuery = [];
-    formExtraAuthorizeParams = [];
-    formRetryOn401 = true;
-    formHeaderName = "X-API-Key";
-    formHeaderPrefix = "";
-    formCredentialField = "";
-    credFields = [];
-    environments = [];
-    defaultEnvironment = "";
-    realmIdSource = "none";
-    tools = [];
-    selectedPreset = "";
-  }
-
-  async function loadPresetNames() {
-    if (presetNames.length) return;
-    loadingPresets = true;
-    try {
-      const res = await fetch('/api/v1/presets', {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      if (res.ok) presetNames = await res.json();
-    } catch (e) { /* ignore */ }
-    finally { loadingPresets = false; }
-  }
-
-  async function applyPreset() {
-    if (!selectedPreset) return;
-    errorMsg = "";
-    try {
-      const res = await fetch(`/api/v1/presets/${encodeURIComponent(selectedPreset)}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      if (!res.ok) throw new Error("Could not load preset");
-      const cfg = await res.json();
-      configToFormState(cfg);
-      // Suggest the preset name if the form name is empty.
-      if (!formName && cfg.name) formName = cfg.name;
-    } catch (err) {
-      errorMsg = err.message;
-    }
-  }
-
-  function kvToObject(rows) {
-    const out = {};
-    for (const r of (rows || [])) {
-      if (r && r.k != null && r.k !== "" && r.v != null) out[r.k] = r.v;
-    }
-    return out;
-  }
-
-  function objectToKv(obj) {
-    return Object.entries(obj || {}).map(([k, v]) => ({ k, v: String(v) }));
-  }
-
-  function formStateToConfig() {
-    const cfg = { provider: formProvider || "" };
-    if (formName) cfg.name = formName;
-    cfg.auth_scheme = formAuthScheme;
-
-    const auth = {};
-    if (formAuthScheme === "oauth2_auth_code") {
-      auth.authorize_url = formAuthorizeUrl;
-      auth.token_url = formTokenUrl;
-      if (formRevokeUrl) auth.revoke_url = formRevokeUrl;
-      if (formScope) auth.scope = formScope;
-      auth.refresh = formRefresh;
-      auth.token_rotates = formTokenRotates;
-      auth.auth_style = formAuthStyle;
-      auth.refresh_expires_in_field = formRefreshExpiresInField;
-      auth.retry_on_401 = formRetryOn401;
-      const eq = kvToObject(formExtraQuery);
-      auth.extra_query = eq;
-      auth.extra_authorize_params = kvToObject(formExtraAuthorizeParams);
-      if (formRedirectUri) cfg.redirect_uri = formRedirectUri;
-    } else if (formAuthScheme === "api_key") {
-      auth.header_name = formHeaderName;
-      auth.header_prefix = formHeaderPrefix;
-      if (formCredentialField) auth.credential_field = formCredentialField;
-      auth.retry_on_401 = formRetryOn401;
-      auth.extra_query = kvToObject(formExtraQuery);
-    }
-    cfg.auth = auth;
-
-    cfg.credentials_fields = credFields.map(f => {
-      const out = { name: f.name, label: f.label, type: f.type || "text", secret: !!f.secret };
-      return out;
-    }).filter(f => f.name);
-
-    cfg.environments = environments.map(e => ({ name: e.name, base_url: e.base_url })).filter(e => e.name);
-    if (defaultEnvironment) cfg.default_environment = defaultEnvironment;
-    cfg.realm_id_source = realmIdSource;
-
-    cfg.tools = tools.map(t => {
-      const tool = {
-        name: t.name,
-        description: t.description || "",
-      };
-      try { tool.input_schema = t.input_schema ? JSON.parse(t.input_schema) : { type: "object", properties: {} }; }
-      catch (e) { tool.input_schema = { type: "object", properties: {} }; }
-      const http = { method: (t.method || "GET").toUpperCase(), path: t.path || "" };
-      const q = kvToObject(t.query);
-      if (Object.keys(q).length) http.query = q;
-      if (t.body && t.body.trim()) http.body = t.body.trim();
-      const h = kvToObject(t.headers);
-      if (Object.keys(h).length) http.headers = h;
-      tool.http = http;
-      return tool;
-    }).filter(t => t.name);
-
-    return cfg;
-  }
-
-  function configToFormState(cfg) {
-    formProvider = cfg.provider || "";
-    formAuthScheme = cfg.auth_scheme || "none";
+  function openEditModal(m) {
+    editingMcpId = m.id;
+    formName = m.name;
+    formDesc = m.description || "";
+    formTransport = m.transport_type;
+    formUrlOrCmd = m.server_url_or_cmd || "";
+    formStatus = m.status || "active";
+    formEnvVarsJson = JSON.stringify(m.env_vars || {}, null, 2);
+    formOrchestrationMetadata = JSON.stringify(m.orchestration_metadata || {}, null, 2);
+    
+    const cfg = m.config || {};
+    formAuthType = cfg.auth_scheme || "none";
     const auth = cfg.auth || {};
+    formHeaderName = auth.header_name || "Authorization";
+    formHeaderPrefix = auth.header_prefix ?? "Bearer ";
     formAuthorizeUrl = auth.authorize_url || "";
     formTokenUrl = auth.token_url || "";
-    formRevokeUrl = auth.revoke_url || "";
     formScope = auth.scope || "";
-    formRefresh = auth.refresh !== false;
-    formTokenRotates = !!auth.token_rotates;
-    formAuthStyle = auth.auth_style || "http_basic";
-    formRefreshExpiresInField = auth.refresh_expires_in_field || "x_refresh_token_expires_in";
-    formRedirectUri = cfg.redirect_uri || "";
-    formExtraQuery = objectToKv(auth.extra_query || {});
-    formExtraAuthorizeParams = objectToKv(auth.extra_authorize_params || {});
-    formRetryOn401 = auth.retry_on_401 !== false;
-    formHeaderName = auth.header_name || "X-API-Key";
-    formHeaderPrefix = auth.header_prefix || "";
-    formCredentialField = auth.credential_field || "";
-
+    
     credFields = (cfg.credentials_fields || []).map(f => ({
-      name: f.name || "", label: f.label || "", type: f.type || "text", secret: !!f.secret
+      name: f.name,
+      label: f.label || f.name,
+      type: f.type || "text",
+      secret: !!f.secret,
+      env: f.env || ""
     }));
-    environments = (cfg.environments || []).map(e => ({ name: e.name || "", base_url: e.base_url || "" }));
-    defaultEnvironment = cfg.default_environment || "";
-    realmIdSource = cfg.realm_id_source || "none";
-
-    tools = (cfg.tools || []).map(t => {
-      const http = t.http || {};
-      return {
-        name: t.name || "",
-        description: t.description || "",
-        method: http.method || "GET",
-        path: http.path || "",
-        query: objectToKv(http.query || {}),
-        body: typeof http.body === "string" ? http.body : (http.body ? JSON.stringify(http.body) : ""),
-        headers: objectToKv(http.headers || {}),
-        input_schema: t.input_schema ? JSON.stringify(t.input_schema, null, 2) : "",
-      };
-    });
+    
+    derivedOAuthEnv = {};
+    if (cfg.auth_scheme === "oauth2_auth_code") {
+      for (const k of ["refresh_token_env", "access_token_env", "realm_id_env", "token_store_env", "keys_file_field", "tokens_file", "refresh_expires_in_field", "extra_authorize_params"]) {
+        if (auth[k] !== undefined) derivedOAuthEnv[k] = auth[k];
+      }
+    }
+    
+    try {
+      const reconstructed = {};
+      if (m.transport_type === "stdio") {
+        const cmdParts = m.server_url_or_cmd.trim().match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [];
+        if (cmdParts.length > 0) {
+          reconstructed.command = cmdParts[0].replace(/^["']|["']$/g, "");
+          reconstructed.args = cmdParts.slice(1).map(p => p.replace(/^["']|["']$/g, ""));
+        } else {
+          reconstructed.command = "";
+          reconstructed.args = [];
+        }
+        
+        reconstructed.env = { ...(m.env_vars || {}) };
+        for (const f of (cfg.credentials_fields || [])) {
+          if (f.env) {
+            reconstructed.env[f.env] = `your_${f.name}_placeholder`;
+          }
+        }
+      } else {
+        reconstructed.url = m.server_url_or_cmd;
+        reconstructed.type = m.transport_type;
+      }
+      
+      if (cfg.credentials_fields && cfg.credentials_fields.length > 0) {
+        reconstructed.credentials_fields = cfg.credentials_fields;
+      }
+      
+      mcpJsonInput = JSON.stringify(reconstructed, null, 2);
+      mcpJsonApplied = "Current configuration reconstructed as JSON.";
+    } catch (e) {
+      mcpJsonInput = "";
+      mcpJsonApplied = "";
+    }
+    
+    mcpJsonError = "";
+    lastPastedEnv = null;
+    showAdvancedAuth = (formAuthType !== "none");
+    discoverResult = null;
+    errorMsg = "";
+    isModalOpen = true;
   }
 
-  let discovering = false;
+  function autoApplyMcpJson() {
+    if (!(mcpJsonInput || "").trim()) { mcpJsonError = ""; mcpJsonApplied = ""; return; }
+    applyMcpJson({ quiet: true });
+  }
 
-  async function handleAutoDiscover() {
-    if (isPlatformInternal) {
-      errorMsg = "Platform-internal servers expose an admin-defined catalog — no discovery needed";
+  function applyMcpJson(opts = {}) {
+    const quiet = opts.quiet === true;
+    const fail = (msg) => { if (!quiet) mcpJsonError = msg; };
+    mcpJsonError = "";
+    mcpJsonApplied = "";
+    const raw = (mcpJsonInput || "").trim();
+    if (!raw) { fail("Paste a config first"); return; }
+
+    let parsed;
+    try { parsed = JSON.parse(raw); }
+    catch (e) { fail(`Not valid JSON — ${e.message}`); return; }
+    if (!parsed || typeof parsed !== "object") { fail("Expected a JSON object"); return; }
+
+    let name = "";
+    let cfg = parsed;
+    const isServerCfg = (o) => o && typeof o === "object" && (o.command || o.url);
+    if (parsed.mcpServers && typeof parsed.mcpServers === "object") {
+      const keys = Object.keys(parsed.mcpServers);
+      if (!keys.length) { fail('"mcpServers" is empty'); return; }
+      name = keys[0];
+      cfg = parsed.mcpServers[name];
+    } else if (!isServerCfg(parsed)) {
+      const key = Object.keys(parsed).find(k => isServerCfg(parsed[k]));
+      if (key) { name = key; cfg = parsed[key]; }
+    }
+
+    if (!isServerCfg(cfg)) {
+      fail('Could not find a server config — it needs "command" (local) or "url" (remote)');
       return;
     }
+
+    const declaredFields = []
+      .concat(Array.isArray(cfg.credentials_fields) ? cfg.credentials_fields : [])
+      .concat(Array.isArray(cfg.credentialsFields) ? cfg.credentialsFields : [])
+      .filter((f) => f && f.name && f.name.trim())
+      .map((f) => ({
+        name: f.name.trim(),
+        label: f.label || f.name,
+        type: f.type || "text",
+        secret: !!f.secret,
+        env: f.env || f.name.trim(),
+      }));
+
+    const isGmailCfg = (o) =>
+      o?.command === "npx" &&
+      Array.isArray(o?.args) &&
+      o.args.some((a) => String(a).includes("@gongrzhe/server-gmail-autoauth-mcp"));
+
+    const GMAIL_PATH_FIELDS = isGmailCfg(cfg)
+      ? [
+          {
+            name: "GMAIL_OAUTH_KEYS_JSON",
+            label: "Gmail OAuth keys (gcp-oauth.keys.json from Google Cloud Console)",
+            type: "textarea",
+            secret: true,
+            env: "GMAIL_OAUTH_PATH",
+            file: "/mcp-servers/gmail-mcp/{client_id}/gcp-oauth.keys.json",
+          },
+        ]
+      : [];
+
+    const perClientEnvNames = new Set(
+      [...declaredFields, ...GMAIL_PATH_FIELDS].map((f) => f.env).filter(Boolean)
+    );
+    const envForClassify = {};
+    if (cfg.env && typeof cfg.env === "object") {
+      for (const [k, v] of Object.entries(cfg.env)) {
+        if (!perClientEnvNames.has(k)) envForClassify[k] = v;
+      }
+    }
+
+    const notes = [];
+    if (cfg.command) {
+      formTransport = "stdio";
+      const args = Array.isArray(cfg.args) ? [...cfg.args] : [];
+      for (const f of declaredFields) {
+        if (f.env && !args.some((a) => String(a).includes("{"))) {
+          args.push(`{${f.env}}`);
+        }
+      }
+      formUrlOrCmd = [cfg.command, ...args].map(shellQuote).join(" ");
+      notes.push("STDIO command");
+    } else {
+      const kind = String(cfg.type || cfg.transport || "").toLowerCase();
+      formTransport = kind === "sse" ? "sse" : "websocket";
+      formUrlOrCmd = cfg.url;
+      notes.push(kind === "sse" ? "SSE endpoint" : "Streamable HTTP endpoint");
+    }
+
+    if (Object.keys(envForClassify).length) {
+      lastPastedEnv = envForClassify;
+      const probe = splitEnvIntoSharedAndCredentials(envForClassify, { oauth: true });
+      const wantsOAuth = Boolean(
+        probe.oauthEnv.refresh_token_env || probe.oauthEnv.access_token_env
+      );
+      formAuthType = wantsOAuth ? "oauth2_auth_code" : (probe.creds.length ? "api_key" : "none");
+      applyEnvDerivation();
+      const shared = Object.keys(JSON.parse(formEnvVarsJson || "{}"));
+      if (shared.length) notes.push(`${shared.length} shared env var(s)`);
+      if (credFields.length) notes.push(`${credFields.length} client credential(s)`);
+      if (wantsOAuth) {
+        const knownRes = applyKnownOAuthDefaults(envForClassify, formAuthorizeUrl, formTokenUrl, formScope);
+        if (knownRes && knownRes.match) {
+          formAuthorizeUrl = knownRes.authorize_url;
+          formTokenUrl = knownRes.token_url;
+          formScope = knownRes.scope;
+          showAdvancedAuth = true;
+          notes.push(`${knownRes.match.label} endpoints pre-filled`);
+        }
+        notes.push("OAuth-supplied token + realm");
+      }
+    } else {
+      lastPastedEnv = null;
+      derivedOAuthEnv = {};
+      credFields = [];
+      formAuthType = "none";
+    }
+
+    for (const f of [...declaredFields, ...GMAIL_PATH_FIELDS]) {
+      if (!credFields.some((c) => c.name === f.name)) credFields.push(f);
+    }
+    if (declaredFields.length) notes.push(`${declaredFields.length} credential field(s) from JSON`);
+    if (isGmailCfg(cfg)) {
+      formAuthType = "oauth2_auth_code";
+      if (!formAuthorizeUrl.trim()) formAuthorizeUrl = "https://accounts.google.com/o/oauth2/auth";
+      if (!formTokenUrl.trim()) formTokenUrl = "https://oauth2.googleapis.com/token";
+      if (!formScope.trim()) formScope = "https://www.googleapis.com/auth/gmail.modify";
+      Object.assign(derivedOAuthEnv, {
+        keys_file_field: "GMAIL_OAUTH_KEYS_JSON",
+        tokens_file: "/mcp-servers/gmail-mcp/{client_id}/credentials.json",
+        refresh_expires_in_field: "refresh_token_expires_in",
+        extra_authorize_params: {
+          access_type: "offline",
+          prompt: "consent",
+          include_granted_scopes: "true",
+        },
+      });
+      const envJson = (() => { try { return JSON.parse(formEnvVarsJson || "{}"); } catch (_) { return {}; } })();
+      if (!envJson.GMAIL_CREDENTIALS_PATH) {
+        envJson.GMAIL_CREDENTIALS_PATH = "/mcp-servers/gmail-mcp/{client_id}/credentials.json";
+      }
+      formEnvVarsJson = JSON.stringify(envJson, null, 2);
+      showAdvancedAuth = true;
+      notes.push("Gmail: OAuth flow (paste keys) configured");
+    }
+    if ((declaredFields.length || GMAIL_PATH_FIELDS.length) && formAuthType !== "oauth2_auth_code") {
+      formAuthType = "api_key";
+      showAdvancedAuth = true;
+    }
+
+    if (!formName && name) formName = name;
+
+    onTransportChange();
+    mcpJsonApplied = `Applied ${notes.join(" + ")}. Review below, then Add Server.`;
+  }
+
+  async function handleAutoDiscover() {
     if (!formUrlOrCmd) {
-      errorMsg = "Please enter a Command or SSE URL first";
+      errorMsg = "Please enter an endpoint URL or command first";
       return;
     }
     discovering = true;
     errorMsg = "";
+    discoverResult = null;
     try {
       const res = await fetch('/api/v1/mcps/discover', {
         method: 'POST',
@@ -260,14 +352,21 @@
         },
         body: JSON.stringify({
           server_url_or_cmd: formUrlOrCmd,
-          transport_type: formTransport
+          transport_type: formTransport,
+          env_vars: (() => { try { return JSON.parse(formEnvVarsJson || "{}"); } catch (e) { return {}; } })(),
         })
       });
-      if (!res.ok) throw new Error("Discovery failed");
       const data = await res.json();
-      formCapsJson = JSON.stringify(data.capabilities, null, 2);
+      if (!res.ok) {
+        discoverResult = { ok: false, detail: data.detail || `HTTP ${res.status}` };
+        return;
+      }
+      discoverResult = { ok: true, tools: (data.capabilities?.tools || []).map(t => t.name) };
+      if (data.orchestration_metadata && Object.keys(data.orchestration_metadata).length > 0) {
+        formOrchestrationMetadata = JSON.stringify(data.orchestration_metadata, null, 2);
+      }
     } catch (err) {
-      errorMsg = "Failed to auto-discover capabilities from MCP server";
+      discoverResult = { ok: false, detail: err.message };
     } finally {
       discovering = false;
     }
@@ -277,28 +376,100 @@
     loading = true;
     errorMsg = "";
     try {
-      let parsedEnv = {};
-      let parsedCaps = {};
-      try { parsedEnv = JSON.parse(formEnvVarsJson); } catch (e) { throw new Error("Invalid Env Vars JSON"); }
-      try { parsedCaps = JSON.parse(formCapsJson); } catch (e) { throw new Error("Invalid Capabilities JSON"); }
+      if (!formName.trim()) throw new Error("Server name is required");
+      const isStdio = formTransport === "stdio";
+      const isPlatformInternal = formTransport === "platform_internal";
+      const isOAuth = formAuthType === "oauth2_auth_code";
+      const needsEndpoint = !isPlatformInternal;
 
-      const config = isPlatformInternal ? formStateToConfig() : {};
-      const toolNames = (config.tools || []).map(t => t.name);
+      if (needsEndpoint && !formUrlOrCmd.trim()) {
+        throw new Error(isStdio ? "Command is required" : "MCP endpoint URL is required");
+      }
+
+      let parsedEnv = {};
+      if (isStdio && formEnvVarsJson.trim()) {
+        try { parsedEnv = JSON.parse(formEnvVarsJson); } catch (e) { throw new Error("Invalid Env Vars JSON"); }
+      }
+
+      let parsedOrchestrationMetadata = {};
+      if (formOrchestrationMetadata.trim()) {
+        try { parsedOrchestrationMetadata = JSON.parse(formOrchestrationMetadata); } catch (e) { throw new Error("Invalid Orchestration Metadata JSON"); }
+      }
+
+      const cleanCredFields = credFields
+        .filter(f => f.name && f.name.trim())
+        .map(f => {
+          const out = { name: f.name.trim(), label: f.label || f.name, type: f.type || "text", secret: !!f.secret };
+          if (isStdio && f.env && f.env.trim()) out.env = f.env.trim();
+          if (isStdio && f.file && String(f.file).trim()) out.file = String(f.file).trim();
+          return out;
+        });
+
+      if (isOAuth && (!formAuthorizeUrl.trim() || !formTokenUrl.trim())) {
+        throw new Error("OAuth 2.0 requires both an Authorize URL and a Token URL");
+      }
+      if (isOAuth) {
+        const names = new Set(cleanCredFields.map(f => f.name));
+        if (!derivedOAuthEnv.keys_file_field && (!names.has("client_id") || !names.has("client_secret"))) {
+          throw new Error("OAuth 2.0 needs 'client_id' and 'client_secret' credential fields");
+        }
+      }
+      if (isStdio && formAuthType !== "none") {
+        const missing = cleanCredFields.filter(f => !f.env);
+        if (missing.length) {
+          throw new Error(
+            `stdio servers pass credentials as env vars — set an "Env var" for: ${missing.map(f => f.name).join(", ")}`
+          );
+        }
+      }
+
+      let auth = {};
+      if (formAuthType === "api_key") {
+        auth = { header_name: formHeaderName || "Authorization", header_prefix: formHeaderPrefix || "" };
+      } else if (isOAuth) {
+        auth = {
+          authorize_url: formAuthorizeUrl.trim(),
+          token_url: formTokenUrl.trim(),
+          header_name: formHeaderName || "Authorization",
+          header_prefix: formHeaderPrefix ?? "Bearer ",
+          refresh: true,
+          auth_style: "http_basic",
+        };
+        if (formScope.trim()) auth.scope = formScope.trim();
+      }
+      Object.assign(auth, derivedOAuthEnv);
+
+      const config = {
+        provider: slugify(formName),
+        auth_scheme: formAuthType,
+        auth,
+        credentials_fields: cleanCredFields,
+        tools: [],
+      };
+      if (isOAuth && derivedOAuthEnv.realm_id_env) {
+        config.realm_id_source = "callback_query";
+      }
+
       const body = {
         name: formName,
         description: formDesc,
         transport_type: formTransport,
-        server_url_or_cmd: isPlatformInternal ? "" : formUrlOrCmd,
-        provider: isPlatformInternal ? (formProvider || "custom") : "custom",
+        server_url_or_cmd: needsEndpoint ? formUrlOrCmd : "",
+        provider: config.provider || "custom",
         base_url: null,
         config,
-        env_vars: isPlatformInternal ? {} : parsedEnv,
-        capabilities: isPlatformInternal ? { tools: toolNames } : parsedCaps,
-        status: "active"
+        env_vars: isStdio ? parsedEnv : {},
+        capabilities: {},
+        orchestration_metadata: parsedOrchestrationMetadata,
+        status: formStatus,
       };
 
-      const res = await fetch('/api/v1/mcps', {
-        method: 'POST',
+      const url = editingMcpId ? `/api/v1/mcps/${editingMcpId}` : '/api/v1/mcps';
+      const method = editingMcpId ? 'PUT' : 'POST';
+      const errorLabel = editingMcpId ? "Failed to save MCP server" : "Failed to add MCP server";
+
+      const res = await fetch(url, {
+        method,
         headers: {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
@@ -308,7 +479,7 @@
 
       if (!res.ok) {
         const data = await res.json();
-        throw new Error(data.detail || "Failed to add MCP server");
+        throw new Error(data.detail || errorLabel);
       }
 
       isModalOpen = false;
@@ -347,31 +518,8 @@
     }
   }
 
-  async function handleUnlinkDevice(mcpId) {
-    if (!confirm("Unlink WhatsApp device?\n\nSession (whatsapp.db) delete hoga aur bridge restart hoga — naya QR dikhega. Phone pe bhi Linked Devices se remove ho jayega.")) return;
-    unlinkState = { ...unlinkState, [mcpId]: { busy: true, done: false, error: '', message: '' } };
-    try {
-      const res = await fetch(`/api/v1/mcps/${mcpId}/unlink-device`, {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Unlink failed');
-      unlinkState = { ...unlinkState, [mcpId]: { busy: false, done: true, error: '', message: data.message } };
-    } catch (err) {
-      unlinkState = { ...unlinkState, [mcpId]: { busy: false, done: false, error: err.message, message: '' } };
-    }
-  }
-
-  // --- small array helpers ---
-  function addCredField() { credFields = [...credFields, { name: "", label: "", type: "text", secret: false }]; }
+  function addCredField() { credFields = [...credFields, { name: "", label: "", type: "text", secret: true, env: "" }]; }
   function removeCredField(i) { credFields = credFields.filter((_, idx) => idx !== i); }
-  function addEnv() { environments = [...environments, { name: "", base_url: "" }]; }
-  function removeEnv(i) { environments = environments.filter((_, idx) => idx !== i); }
-  function addTool() { tools = [...tools, { name: "", description: "", method: "GET", path: "", query: [], body: "", headers: [], input_schema: "" }]; }
-  function removeTool(i) { tools = tools.filter((_, idx) => idx !== i); }
-  function addKv(arr) { arr.push({ k: "", v: "" }); }
-  function removeKv(arr, i) { arr.splice(i, 1); }
 </script>
 
 <div class="space-y-6">
@@ -379,448 +527,60 @@
     <div>
       <h2 class="text-xl font-bold text-white flex items-center gap-2">
         <Cpu class="w-6 h-6 text-purple-400" />
-        Model Context Protocol (MCP) Integrations
+        Model Context Protocol (MCP) Servers
       </h2>
-      <p class="text-sm text-slate-400">Connect any third-party provider or STDIO/SSE MCP server. Nothing is hardcoded — every platform-internal provider is defined by its config.</p>
+      <p class="text-sm text-slate-400">Register an MCP server once; each client connects with their own credentials.</p>
     </div>
     <button
       on:click={openCreateModal}
-      class="inline-flex items-center gap-2 px-4 py-2.5 bg-purple-600 hover:bg-purple-500 text-white text-sm font-semibold rounded-xl shadow-lg transition-all"
+      class="inline-flex items-center gap-2 px-4 py-2.5 bg-purple-600 hover:bg-purple-500 text-white text-sm font-semibold rounded-xl shadow-lg transition-all cursor-pointer"
     >
       <Plus class="w-4 h-4" />
-      Connect MCP Server
+      Add MCP Server
     </button>
   </div>
 
-  <!-- MCP List Cards -->
-  <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-    {#each mcps as m}
-      <div class="bg-slate-900/70 border border-slate-800 hover:border-slate-700 rounded-2xl p-5 flex flex-col justify-between space-y-4 shadow-xl">
-        <div>
-          <div class="flex items-start justify-between gap-2">
-            <div>
-              <span class="px-2 py-0.5 text-[10px] font-semibold text-purple-400 bg-purple-500/10 border border-purple-500/20 rounded uppercase">
-                {m.transport_type}
-              </span>
-              {#if m.provider && m.provider !== 'custom'}
-                <span class="ml-1 px-2 py-0.5 text-[10px] font-semibold text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 rounded uppercase">
-                  {m.provider}
-                </span>
-              {/if}
-              <h3 class="mt-2 text-base font-bold text-white">{m.name}</h3>
-            </div>
-            <span class="text-xs px-2 py-1 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 rounded font-medium">
-              {m.status}
-            </span>
-          </div>
-
-          <p class="mt-3 text-xs text-slate-300">
-            {m.description}
-          </p>
-
-          {#if m.transport_type === 'platform_internal'}
-            <div class="mt-3 p-2 bg-slate-950 rounded-lg border border-slate-800 font-mono text-[11px] text-emerald-300 truncate">
-              Platform-Internal{#if m.config?.name} · {m.config.name}{/if}
-            </div>
-          {:else}
-            <div class="mt-3 p-2 bg-slate-950 rounded-lg border border-slate-800 font-mono text-[11px] text-purple-300 truncate">
-              {m.server_url_or_cmd}
-            </div>
-          {/if}
-
-          {#if m.capabilities && m.capabilities.tools}
-            <div class="mt-3">
-              <span class="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">Tools:</span>
-              <span class="ml-1 text-[11px] text-slate-300">
-                {(m.capabilities.tools || []).length} offered
-              </span>
-            </div>
-          {/if}
-        </div>
-
-        <div class="flex items-center justify-between pt-3 border-t border-slate-800 text-xs">
-          <button
-            on:click={() => pingMCP(m.id)}
-            class="px-3 py-1.5 bg-purple-600/20 hover:bg-purple-600 text-purple-300 hover:text-white rounded-lg transition-colors flex items-center gap-1.5 font-semibold"
-          >
-            <Activity class="w-3.5 h-3.5" /> Ping
-          </button>
-
-          {#if pingResults[m.id]}
-            <span class="text-xs text-emerald-400 font-mono">
-              {pingResults[m.id].latency_ms}ms
-            </span>
-          {/if}
-
-          {#if isWhatsAppBridge(m)}
-            {#if unlinkState[m.id]?.busy}
-              <span class="text-xs text-amber-400 animate-pulse">Unlinking…</span>
-            {:else}
-              <button
-                on:click={() => handleUnlinkDevice(m.id)}
-                class="px-3 py-1.5 bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white rounded-lg transition-colors font-semibold"
-                title="Delete whatsapp.db session + restart bridge → naya QR"
-              >
-                Unlink Device
-              </button>
-            {/if}
-          {/if}
-
-          <button
-            on:click={() => handleDelete(m.id)}
-            class="p-1.5 text-slate-400 hover:text-rose-400 hover:bg-slate-800 rounded-lg transition-colors"
-          >
-            <Trash2 class="w-4 h-4" />
-          </button>
-        </div>
-
-        {#if unlinkState[m.id]?.message}
-          <div class="text-[11px] text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 rounded-lg p-2 leading-relaxed">
-            {unlinkState[m.id].message}
-          </div>
-        {/if}
-        {#if unlinkState[m.id]?.error}
-          <div class="text-[11px] text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-lg p-2 leading-relaxed">
-            {unlinkState[m.id].error}
-          </div>
-        {/if}
-      </div>
-    {/each}
-  </div>
+  <MCPServerGrid
+    {mcps}
+    {pingResults}
+    onPing={pingMCP}
+    onEdit={openEditModal}
+    onDelete={handleDelete}
+  />
 </div>
 
-<!-- Add MCP Modal -->
-<Modal isOpen={isModalOpen} title="Connect Model Context Protocol (MCP) Server" onClose={() => isModalOpen = false}>
-  {#if errorMsg}
-    <div class="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl text-rose-400 text-sm">
-      {errorMsg}
-    </div>
-  {/if}
-
-  <div class="space-y-4">
-    <div>
-      <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">MCP Server Name</label>
-      <input
-        type="text"
-        bind:value={formName}
-        placeholder="e.g. QuickBooks Online"
-        class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-purple-500"
-      />
-    </div>
-
-    <div>
-      <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Description</label>
-      <textarea
-        bind:value={formDesc}
-        rows="2"
-        placeholder="What capabilities does this provider expose?"
-        class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-purple-500"
-      ></textarea>
-    </div>
-
-    <div class="grid grid-cols-2 gap-4">
-      <div>
-        <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Transport Protocol</label>
-        <select
-          bind:value={formTransport}
-          class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-purple-500"
-        >
-          <option value="stdio">STDIO (Process Execution)</option>
-          <option value="sse">SSE (Server-Sent Events HTTP)</option>
-          <option value="websocket">WebSocket / Streamable HTTP</option>
-          <option value="platform_internal">Platform-Internal (Direct API)</option>
-        </select>
-      </div>
-
-      {#if !isPlatformInternal}
-        <div>
-          <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Command or SSE URL</label>
-          <div class="flex gap-2">
-            <input
-              type="text"
-              bind:value={formUrlOrCmd}
-              placeholder="e.g. npx -y @my-org/mcp-server or http://..."
-              class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-purple-500 font-mono"
-            />
-            <button
-              type="button"
-              on:click={handleAutoDiscover}
-              disabled={discovering}
-              class="px-3 py-2 bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold rounded-xl shrink-0 transition-colors flex items-center gap-1 disabled:opacity-50"
-              title="Auto-discover tools and capabilities"
-            >
-              {discovering ? '...' : '🔍 Discover'}
-            </button>
-          </div>
-        </div>
-      {/if}
-    </div>
-
-    {#if isPlatformInternal}
-      <!-- Preset loader -->
-      <div class="p-3 bg-slate-950/60 border border-slate-800 rounded-xl">
-        <div class="flex items-end gap-2">
-          <div class="flex-1">
-            <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Load Preset (optional)</label>
-            <select
-              bind:value={selectedPreset}
-              on:change={loadPresetNames}
-              class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-purple-500"
-            >
-              <option value="">— Select a preset —</option>
-              {#each presetNames as p}
-                <option value={p}>{p}</option>
-              {/each}
-            </select>
-          </div>
-          <button
-            type="button"
-            on:click={applyPreset}
-            disabled={!selectedPreset}
-            class="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-semibold rounded-xl transition-colors"
-          >
-            Load
-          </button>
-        </div>
-        <p class="mt-2 text-[11px] text-slate-500">Loading a preset fills the form below with a known-good provider config; you can edit anything before saving.</p>
-      </div>
-
-      <!-- Provider + auth scheme -->
-      <div class="grid grid-cols-2 gap-4">
-        <div>
-          <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Provider (free text)</label>
-          <input
-            type="text"
-            bind:value={formProvider}
-            placeholder="e.g. quickbooks, stripe, my-api"
-            class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-purple-500 font-mono"
-          />
-        </div>
-        <div>
-          <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Auth Scheme</label>
-          <select
-            bind:value={formAuthScheme}
-            class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-purple-500"
-          >
-            <option value="none">None</option>
-            <option value="api_key">API Key (header)</option>
-            <option value="oauth2_auth_code">OAuth2 Authorization Code</option>
-          </select>
-        </div>
-      </div>
-
-      <!-- OAuth2 auth fields -->
-      {#if formAuthScheme === 'oauth2_auth_code'}
-        <div class="p-3 bg-slate-950/40 border border-slate-800 rounded-xl space-y-3">
-          <div class="text-xs font-semibold text-slate-300 uppercase tracking-wider">OAuth2 Settings</div>
-          <div class="grid grid-cols-2 gap-3">
-            <input type="text" bind:value={formAuthorizeUrl} placeholder="Authorize URL" class="col-span-2 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-purple-500" />
-            <input type="text" bind:value={formTokenUrl} placeholder="Token URL" class="col-span-2 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-purple-500" />
-            <input type="text" bind:value={formRevokeUrl} placeholder="Revoke URL (optional)" class="col-span-2 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-purple-500" />
-            <input type="text" bind:value={formScope} placeholder="Scope" class="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-purple-500" />
-            <input type="text" bind:value={formRefreshExpiresInField} placeholder="refresh_expires_in_field" class="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-purple-500" />
-            <input type="text" bind:value={formRedirectUri} placeholder="Redirect URI (optional override)" class="col-span-2 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-purple-500" />
-          </div>
-          <div class="grid grid-cols-3 gap-3 text-xs text-slate-300">
-            <label class="flex items-center gap-2"><input type="checkbox" bind:checked={formRefresh} /> refresh</label>
-            <label class="flex items-center gap-2"><input type="checkbox" bind:checked={formTokenRotates} /> token_rotates</label>
-            <label class="flex items-center gap-2"><input type="checkbox" bind:checked={formRetryOn401} /> retry_on_401</label>
-          </div>
-          <div>
-            <label class="block text-[11px] text-slate-400 mb-1">Auth Style</label>
-            <select bind:value={formAuthStyle} class="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-purple-500">
-              <option value="http_basic">HTTP Basic (client_id:secret)</option>
-              <option value="body">Body (form fields)</option>
-            </select>
-          </div>
-          <div>
-            <div class="flex items-center justify-between mb-1">
-              <span class="text-[11px] text-slate-400">Extra authorize params</span>
-              <button type="button" on:click={() => addKv(formExtraAuthorizeParams)} class="text-[10px] px-1.5 py-0.5 bg-slate-700 hover:bg-slate-600 text-slate-200 rounded">+ add</button>
-            </div>
-            <p class="text-[10px] text-slate-500 mb-1">Merged into the authorize URL (e.g. Google's access_type / prompt).</p>
-            {#each formExtraAuthorizeParams as aprow, api_i}
-              <div class="flex gap-1 mb-1">
-                <input type="text" bind:value={aprow.k} placeholder="key" class="flex-1 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-white font-mono" />
-                <input type="text" bind:value={aprow.v} placeholder="value" class="flex-1 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-white font-mono" />
-                <button type="button" on:click={() => removeKv(formExtraAuthorizeParams, api_i)} class="px-1.5 text-rose-400 hover:bg-slate-800 rounded">✕</button>
-              </div>
-            {/each}
-          </div>
-        </div>
-      {:else if formAuthScheme === 'api_key'}
-        <div class="p-3 bg-slate-950/40 border border-slate-800 rounded-xl space-y-3">
-          <div class="text-xs font-semibold text-slate-300 uppercase tracking-wider">API Key Settings</div>
-          <div class="grid grid-cols-3 gap-3">
-            <input type="text" bind:value={formHeaderName} placeholder="Header name" class="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-purple-500" />
-            <input type="text" bind:value={formHeaderPrefix} placeholder="Prefix (e.g. Bearer)" class="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-purple-500" />
-            <input type="text" bind:value={formCredentialField} placeholder="Cred field (default first secret)" class="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-purple-500" />
-          </div>
-          <label class="flex items-center gap-2 text-xs text-slate-300"><input type="checkbox" bind:checked={formRetryOn401} /> retry_on_401</label>
-        </div>
-      {/if}
-
-      <!-- Extra query params (shared by oauth2 + api_key) -->
-      {#if formAuthScheme !== 'none'}
-        <div class="p-3 bg-slate-950/40 border border-slate-800 rounded-xl">
-          <div class="flex items-center justify-between mb-2">
-            <span class="text-xs font-semibold text-slate-300 uppercase tracking-wider">Extra Query Params (every call)</span>
-            <button type="button" on:click={() => addKv(formExtraQuery)} class="text-xs px-2 py-1 bg-purple-600/30 hover:bg-purple-600 text-purple-200 rounded">+ Add</button>
-          </div>
-          {#each formExtraQuery as row, i}
-            <div class="flex gap-2 mb-1.5">
-              <input type="text" bind:value={row.k} placeholder="key" class="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white font-mono" />
-              <input type="text" bind:value={row.v} placeholder="value" class="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white font-mono" />
-              <button type="button" on:click={() => removeKv(formExtraQuery, i)} class="px-2 text-rose-400 hover:bg-slate-800 rounded">✕</button>
-            </div>
-          {/each}
-        </div>
-      {/if}
-
-      <!-- Credential fields -->
-      <div class="p-3 bg-slate-950/40 border border-slate-800 rounded-xl">
-        <div class="flex items-center justify-between mb-2">
-          <span class="text-xs font-semibold text-slate-300 uppercase tracking-wider">Credential Fields (client supplies at connect)</span>
-          <button type="button" on:click={addCredField} class="text-xs px-2 py-1 bg-purple-600/30 hover:bg-purple-600 text-purple-200 rounded">+ Add field</button>
-        </div>
-        <p class="text-[11px] text-slate-500 mb-2">Secrets are Fernet-encrypted at rest; the admin never sees client-supplied secret values.</p>
-        {#each credFields as cf, i}
-          <div class="grid grid-cols-12 gap-2 mb-1.5">
-            <input type="text" bind:value={cf.name} placeholder="name" class="col-span-3 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white font-mono" />
-            <input type="text" bind:value={cf.label} placeholder="label" class="col-span-4 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white" />
-            <select bind:value={cf.type} class="col-span-3 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white">
-              <option value="text">text</option>
-              <option value="password">password</option>
-              <option value="select">select</option>
-            </select>
-            <label class="col-span-1 flex items-center justify-center gap-1 text-[10px] text-slate-300" title="secret">
-              <input type="checkbox" bind:checked={cf.secret} /> secret
-            </label>
-            <button type="button" on:click={() => removeCredField(i)} class="col-span-1 px-2 text-rose-400 hover:bg-slate-800 rounded">✕</button>
-          </div>
-        {/each}
-      </div>
-
-      <!-- Environments + realm_id source -->
-      <div class="p-3 bg-slate-950/40 border border-slate-800 rounded-xl">
-        <div class="flex items-center justify-between mb-2">
-          <span class="text-xs font-semibold text-slate-300 uppercase tracking-wider">Environments (base URL templates)</span>
-          <button type="button" on:click={addEnv} class="text-xs px-2 py-1 bg-purple-600/30 hover:bg-purple-600 text-purple-200 rounded">+ Add env</button>
-        </div>
-        <p class="text-[11px] text-slate-500 mb-2">Use <code class="text-emerald-300">{`{realm_id}`}</code> in base_url to substitute the connection's realm.</p>
-        {#each environments as env, i}
-          <div class="flex gap-2 mb-1.5">
-            <input type="text" bind:value={env.name} placeholder="name (e.g. sandbox)" class="w-1/3 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white font-mono" />
-            <input type="text" bind:value={env.base_url} placeholder="base_url template" class="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white font-mono" />
-            <button type="button" on:click={() => removeEnv(i)} class="px-2 text-rose-400 hover:bg-slate-800 rounded">✕</button>
-          </div>
-        {/each}
-        <div class="grid grid-cols-2 gap-3 mt-2">
-          <div>
-            <label class="block text-[11px] text-slate-400 mb-1">Default environment</label>
-            <input type="text" bind:value={defaultEnvironment} placeholder="sandbox" class="w-full bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white font-mono" />
-          </div>
-          <div>
-            <label class="block text-[11px] text-slate-400 mb-1">realm_id source</label>
-            <select bind:value={realmIdSource} class="w-full bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white">
-              <option value="none">none</option>
-              <option value="callback_query">callback_query (OAuth callback)</option>
-              <option value="credentials_field">credentials_field (specify below)</option>
-            </select>
-          </div>
-        </div>
-      </div>
-
-      <!-- Tools -->
-      <div class="p-3 bg-slate-950/40 border border-slate-800 rounded-xl">
-        <div class="flex items-center justify-between mb-2">
-          <span class="text-xs font-semibold text-slate-300 uppercase tracking-wider">Tools (HTTP request templates)</span>
-          <button type="button" on:click={addTool} class="text-xs px-2 py-1 bg-purple-600/30 hover:bg-purple-600 text-purple-200 rounded">+ Add tool</button>
-        </div>
-        <p class="text-[11px] text-slate-500 mb-2">Use <code class="text-emerald-300">{`{arg_name}`}</code> / <code class="text-emerald-300">{`{realm_id}`}</code> in path, query, body, headers.</p>
-        {#each tools as t, i}
-          <div class="mb-3 p-2 bg-slate-900/60 border border-slate-800 rounded-lg space-y-2">
-            <div class="flex gap-2">
-              <input type="text" bind:value={t.name} placeholder="tool name" class="flex-1 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-xs text-white font-mono" />
-              <select bind:value={t.method} class="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-xs text-white">
-                <option value="GET">GET</option>
-                <option value="POST">POST</option>
-                <option value="PUT">PUT</option>
-                <option value="PATCH">PATCH</option>
-                <option value="DELETE">DELETE</option>
-              </select>
-              <button type="button" on:click={() => removeTool(i)} class="px-2 text-rose-400 hover:bg-slate-800 rounded">✕</button>
-            </div>
-            <input type="text" bind:value={t.description} placeholder="description" class="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-xs text-white" />
-            <input type="text" bind:value={t.path} placeholder="path (e.g. /customer/{customer_id})" class="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-xs text-white font-mono" />
-            <!-- query rows -->
-            <div>
-              <div class="flex items-center justify-between mb-1">
-                <span class="text-[10px] text-slate-400 uppercase">query</span>
-                <button type="button" on:click={() => addKv(t.query)} class="text-[10px] px-1.5 py-0.5 bg-slate-700 hover:bg-slate-600 text-slate-200 rounded">+ add</button>
-              </div>
-              {#each t.query as qrow, qi}
-                <div class="flex gap-1 mb-1">
-                  <input type="text" bind:value={qrow.k} placeholder="key" class="flex-1 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-white font-mono" />
-                  <input type="text" bind:value={qrow.v} placeholder="value (template)" class="flex-1 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-white font-mono" />
-                  <button type="button" on:click={() => removeKv(t.query, qi)} class="px-1.5 text-rose-400 hover:bg-slate-800 rounded">✕</button>
-                </div>
-              {/each}
-            </div>
-            <!-- body -->
-            <input type="text" bind:value={t.body} placeholder="body (template string, e.g. {body})" class="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-xs text-white font-mono" />
-            <!-- headers rows -->
-            <div>
-              <div class="flex items-center justify-between mb-1">
-                <span class="text-[10px] text-slate-400 uppercase">headers</span>
-                <button type="button" on:click={() => addKv(t.headers)} class="text-[10px] px-1.5 py-0.5 bg-slate-700 hover:bg-slate-600 text-slate-200 rounded">+ add</button>
-              </div>
-              {#each t.headers as hrow, hi}
-                <div class="flex gap-1 mb-1">
-                  <input type="text" bind:value={hrow.k} placeholder="header" class="flex-1 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-white font-mono" />
-                  <input type="text" bind:value={hrow.v} placeholder="value (template)" class="flex-1 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-white font-mono" />
-                  <button type="button" on:click={() => removeKv(t.headers, hi)} class="px-1.5 text-rose-400 hover:bg-slate-800 rounded">✕</button>
-                </div>
-              {/each}
-            </div>
-            <!-- input schema -->
-            <textarea bind:value={t.input_schema} rows="2" placeholder='input_schema JSON (optional)' class="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-emerald-300 font-mono"></textarea>
-          </div>
-        {/each}
-      </div>
-    {:else}
-      <div>
-        <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Environment Variables (JSON)</label>
-        <textarea
-          bind:value={formEnvVarsJson}
-          rows="2"
-          class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-xs font-mono text-purple-300 focus:outline-none focus:border-purple-500"
-        ></textarea>
-      </div>
-      <div>
-        <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Offered Capabilities (JSON)</label>
-        <textarea
-          bind:value={formCapsJson}
-          rows="2"
-          class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-xs font-mono text-emerald-300 focus:outline-none focus:border-purple-500"
-        ></textarea>
-      </div>
-    {/if}
-  </div>
-
-  <div class="flex justify-end gap-3 pt-4 border-t border-slate-800">
-    <button
-      on:click={() => isModalOpen = false}
-      class="px-4 py-2 bg-slate-800 text-slate-300 text-sm font-semibold rounded-xl"
-    >
-      Cancel
-    </button>
-    <button
-      on:click={handleSave}
-      disabled={loading}
-      class="px-5 py-2 bg-purple-600 hover:bg-purple-500 text-white text-sm font-semibold rounded-xl shadow-lg disabled:opacity-50"
-    >
-      {loading ? "Connecting..." : "Connect Server"}
-    </button>
-  </div>
-</Modal>
+<MCPServerModal
+  {isModalOpen}
+  {editingMcpId}
+  {errorMsg}
+  {loading}
+  bind:formName
+  bind:formDesc
+  bind:formTransport
+  bind:formUrlOrCmd
+  bind:formStatus
+  bind:formAuthType
+  bind:formHeaderName
+  bind:formHeaderPrefix
+  bind:formAuthorizeUrl
+  bind:formTokenUrl
+  bind:formScope
+  bind:formOrchestrationMetadata
+  bind:credFields
+  bind:formEnvVarsJson
+  bind:mcpJsonInput
+  {mcpJsonError}
+  {mcpJsonApplied}
+  bind:showAdvancedAuth
+  {discovering}
+  {discoverResult}
+  onClose={() => isModalOpen = false}
+  onSave={handleSave}
+  onAutoDiscover={handleAutoDiscover}
+  {onTransportChange}
+  {onAuthTypeChange}
+  {autoApplyMcpJson}
+  {applyMcpJson}
+  {addCredField}
+  {removeCredField}
+/>

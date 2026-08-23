@@ -1,7 +1,6 @@
 from datetime import datetime, timezone
-from typing import Optional
 import secrets
-from sqlalchemy import String, Boolean, DateTime, Text, JSON
+from sqlalchemy import String, Boolean, DateTime, JSON
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 

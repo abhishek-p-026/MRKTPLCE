@@ -1,7 +1,7 @@
 """Generic platform-internal provider connection router (client-facing).
 
 Replaces the QuickBooks-specific ``quickbooks.py``. Every provider behavior is
-read from the MCPServer's config (see ``services/presets/*.json``), so this
+read from the MCPServer's config (a JSON document stored on the row), so this
 router is fully provider-agnostic — no ``provider == "quickbooks"`` branches.
 
 All endpoints are protected by the shared ``verify_client_credential`` dependency
@@ -10,6 +10,8 @@ platform stores secret values + tokens Fernet-encrypted.
 """
 from __future__ import annotations
 
+import logging
+import os
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -18,10 +20,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import cipher
-from app.core.database import get_db
+from app.core.database import get_db, get_client_db
 from app.api.deps import verify_client_credential
 from app.models.client_credential import ClientCredential
-from app.models.mcp import MCPServer, MCPTransportType
+from app.models.mcp import MCPServer
 from app.models.provider_connection import ProviderConnection
 from app.schemas.provider import (
     ProviderConfigResponse,
@@ -33,14 +35,12 @@ from app.schemas.provider import (
     ProviderStatus,
     ProviderToolPublic,
 )
-from app.services import provider_auth, provider_config
+from app.services import mcp_runtime, provider_auth, provider_config
+from app.services.client_mcp_access import set_mcp_access
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/client/providers", tags=["Provider Connections"])
-
-
-def _assert_platform_internal(mcp: MCPServer) -> None:
-    if MCPTransportType(mcp.transport_type) != MCPTransportType.PLATFORM_INTERNAL:
-        raise HTTPException(status_code=400, detail="Selected MCP server is not platform_internal")
 
 
 def _resolve_realm_id(config: dict, conn: ProviderConnection, realm_id_query: str) -> str:
@@ -58,6 +58,23 @@ def _resolve_redirect_uri(config: dict) -> str:
     return config.get("redirect_uri") or provider_config._resolve_redirect_uri(config)
 
 
+def _clear_token_store(mcp: MCPServer, conn: ProviderConnection) -> None:
+    """Drop the file a spawned server persists this client's rotated tokens to.
+
+    That file takes precedence over the credentials we inject, so a stale one
+    would silently override a freshly authorized token and leave the client
+    connected to nothing. Removing it on (dis)connect makes the next spawn pick
+    up whatever the platform just stored.
+    """
+    for path in mcp_runtime.token_store_paths(mcp, conn):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:  # noqa: BLE001
+            logger.warning("could not clear token store %s: %s", path, e)
+
+
 @router.get("/{mcp_id}/config", response_model=ProviderConfigResponse)
 async def get_provider_config(
     mcp_id: int,
@@ -70,7 +87,6 @@ async def get_provider_config(
     mcp = result.scalar_one_or_none()
     if not mcp or mcp.status != "active":
         raise HTTPException(status_code=404, detail="MCP server not found or inactive")
-    _assert_platform_internal(mcp)
     try:
         config = provider_config.load_provider_config(mcp)
     except provider_config.ProviderConfigError as e:
@@ -113,6 +129,7 @@ async def connect_provider(
     body: ProviderConnectRequest,
     cred: ClientCredential = Depends(verify_client_credential),
     db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db),
 ):
     """Store the client's provider credentials and either return the OAuth2
     authorization URL (oauth2_auth_code) or mark the connection connected
@@ -121,7 +138,6 @@ async def connect_provider(
     mcp = result.scalar_one_or_none()
     if not mcp or mcp.status != "active":
         raise HTTPException(status_code=404, detail="MCP server not found or inactive")
-    _assert_platform_internal(mcp)
     try:
         config = provider_config.load_provider_config(mcp)
     except provider_config.ProviderConfigError as e:
@@ -148,7 +164,7 @@ async def connect_provider(
 
     env = body.environment or config.get("default_environment") or ""
 
-    conn = await provider_auth.get_connection(db, cred.id, mcp.id)
+    conn = await provider_auth.get_connection(client_db, cred.id, mcp.id)
     if not conn:
         conn = ProviderConnection(
             client_credential_id=cred.id,
@@ -159,15 +175,18 @@ async def connect_provider(
             environment=env,
             is_connected=False,
         )
-        db.add(conn)
+        client_db.add(conn)
     else:
         conn.credentials_encrypted = encrypted_creds
         conn.provider = config.get("provider", mcp.provider or "")
         conn.auth_scheme = auth_scheme
         conn.environment = env
-    await db.commit()
+    await client_db.commit()
 
     if provider_config.requires_redirect(config):
+        # New auth is pending until the callback completes.
+        conn.is_connected = False
+        await client_db.commit()
         state = provider_auth.make_state(cred.id, mcp.id)
         redirect_uri = _resolve_redirect_uri(config)
         auth_url = provider_auth.build_authorization_url(config, credentials, redirect_uri, state)
@@ -176,7 +195,13 @@ async def connect_provider(
     # api_key / none: connected immediately, no OAuth round-trip.
     conn.is_connected = True
     conn.connected_at = datetime.now(timezone.utc)
-    await db.commit()
+    await client_db.commit()
+    # Successful connect also enables the MCP integration for this client, so
+    # the paste-credentials flow works without a separate "Reconnect" click.
+    await set_mcp_access(client_db, cred.id, mcp.id, enabled=True)
+    # Materialize `file`-template credentials (e.g. Gmail keys/tokens) right
+    # away so the per-client files exist at connect time, before any tool call.
+    mcp_runtime.materialize_cred_files(config, conn)
     return ProviderConnectResponse(connected=True)
 
 
@@ -187,6 +212,7 @@ async def provider_callback(
     state: str = Query(...),
     realmId: str = Query(""),
     db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db),
 ):
     """OAuth2 authorization-code callback. Hit by the browser (the provider
     popup), not with an X-Client-Key — the link back to a client credential is
@@ -196,7 +222,7 @@ async def provider_callback(
     except Exception:  # noqa: BLE001
         raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
 
-    conn = await provider_auth.get_connection(db, payload["cc"], payload["m"])
+    conn = await provider_auth.get_connection(client_db, payload["cc"], payload["m"])
     if not conn:
         raise HTTPException(status_code=404, detail="No pending connection for this state")
 
@@ -223,7 +249,19 @@ async def provider_callback(
         raise HTTPException(status_code=502, detail=f"Provider token exchange failed: {e.body}")
 
     provider_auth.apply_token_response(conn, token_body, realm_id=realm_id, config=config)
-    await db.commit()
+    await client_db.commit()
+    # A spawned server's own token file outranks anything we inject, so clear it
+    # here — otherwise this freshly authorized token would never be used.
+    _clear_token_store(mcp, conn)
+    # Write the per-client credential files right away: the pasted keys file and
+    # the tokens file derived from the OAuth result (GongRzhe server needs both).
+    mcp_runtime.materialize_cred_files(config, conn)
+    mcp_runtime.write_oauth_token_file(conn, config)
+    # Any pooled session was spawned without the fresh tokens — tear it down so
+    # the next call re-spawns with the files just written.
+    await mcp_runtime.evict_client_session(conn.mcp_id, conn.client_credential_id)
+    # Complete the integration enable started by connect (OAuth connects on callback).
+    await set_mcp_access(client_db, conn.client_credential_id, conn.mcp_id, enabled=True)
 
     return HTMLResponse(
         "<html><body><script>"
@@ -237,9 +275,9 @@ async def provider_callback(
 async def provider_status(
     mcp_id: int,
     cred: ClientCredential = Depends(verify_client_credential),
-    db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db),
 ):
-    conn = await provider_auth.get_connection(db, cred.id, mcp_id)
+    conn = await provider_auth.get_connection(client_db, cred.id, mcp_id)
     if not conn:
         return ProviderStatus(connected=False)
     return ProviderStatus(
@@ -256,8 +294,9 @@ async def refresh_provider(
     mcp_id: int,
     cred: ClientCredential = Depends(verify_client_credential),
     db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db),
 ):
-    conn = await provider_auth.get_connection(db, cred.id, mcp_id)
+    conn = await provider_auth.get_connection(client_db, cred.id, mcp_id)
     if not conn or not conn.is_connected:
         raise HTTPException(status_code=404, detail="No connected provider account")
     mcp_result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
@@ -271,7 +310,7 @@ async def refresh_provider(
     if not provider_config.requires_redirect(config):
         raise HTTPException(status_code=400, detail="Provider does not use token refresh")
     try:
-        await provider_auth.refresh_tokens(conn, db, config)
+        await provider_auth.refresh_tokens(conn, client_db, config)
     except provider_auth.ReconnectRequiredError as e:
         raise HTTPException(status_code=401, detail=str(e))
     return ProviderRefreshResponse(
@@ -286,8 +325,9 @@ async def disconnect_provider(
     mcp_id: int,
     cred: ClientCredential = Depends(verify_client_credential),
     db: AsyncSession = Depends(get_db),
+    client_db: AsyncSession = Depends(get_client_db),
 ):
-    conn = await provider_auth.get_connection(db, cred.id, mcp_id)
+    conn = await provider_auth.get_connection(client_db, cred.id, mcp_id)
     if not conn:
         return {"status": "not_connected"}
     mcp_result = await db.execute(select(MCPServer).where(MCPServer.id == mcp_id))
@@ -304,5 +344,8 @@ async def disconnect_provider(
     conn.tokens_encrypted = {}
     conn.token_expires_at = datetime.now(timezone.utc)
     conn.refresh_token_expires_at = datetime.now(timezone.utc)
-    await db.commit()
+    await client_db.commit()
+    # Leave no rotated copy of the client's credentials behind on disk.
+    if mcp is not None:
+        _clear_token_store(mcp, conn)
     return {"status": "disconnected"}

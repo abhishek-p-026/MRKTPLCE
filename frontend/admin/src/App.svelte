@@ -1,14 +1,12 @@
 <script>
   import { onMount } from 'svelte';
-  import { 
-    LayoutDashboard, 
-    Wrench, 
-    Cpu, 
-    Network, 
-    Users, 
+  import {
+    LayoutDashboard,
+    Cpu,
+    Users,
     Key,
-    LogOut, 
-    ShieldCheck, 
+    LogOut,
+    ShieldCheck,
     Zap,
     Menu,
     X,
@@ -16,9 +14,7 @@
   } from '@lucide/svelte';
 
   import Dashboard from './lib/components/Dashboard.svelte';
-  import ToolRegistry from './lib/components/ToolRegistry.svelte';
   import MCPServers from './lib/components/MCPServers.svelte';
-  import ThirdPartyAPIs from './lib/components/ThirdPartyAPIs.svelte';
   import UserManagement from './lib/components/UserManagement.svelte';
   import ClientCredentials from './lib/components/ClientCredentials.svelte';
 
@@ -44,9 +40,7 @@
     system_status: "operational"
   };
 
-  let toolsList = [];
   let mcpsList = [];
-  let apisList = [];
   let usersList = [];
   let credentialsList = [];
 
@@ -91,9 +85,7 @@
     token = '';
     currentUser = null;
     stats = { users: { total: 0 }, tools: { total: 0 }, mcp_servers: { total: 0 }, third_party_apis: { total: 0 }, client_credentials: { total: 0 }, system_status: "operational" };
-    toolsList = [];
     mcpsList = [];
-    apisList = [];
     usersList = [];
     credentialsList = [];
     localStorage.removeItem('token');
@@ -118,17 +110,9 @@
       const statsRes = await authCheck(await fetch('/api/v1/dashboard/stats', { headers }));
       if (statsRes.ok) stats = await statsRes.json();
 
-      // Fetch tools
-      const toolsRes = await authCheck(await fetch('/api/v1/tools', { headers }));
-      if (toolsRes.ok) toolsList = await toolsRes.json();
-
       // Fetch MCPs
       const mcpsRes = await authCheck(await fetch('/api/v1/mcps', { headers }));
       if (mcpsRes.ok) mcpsList = await mcpsRes.json();
-
-      // Fetch 3rd party APIs
-      const apisRes = await authCheck(await fetch('/api/v1/third-party-apis', { headers }));
-      if (apisRes.ok) apisList = await apisRes.json();
 
       // Fetch Client Credentials
       const credsRes = await authCheck(await fetch('/api/v1/credentials', { headers }));
@@ -165,8 +149,8 @@
 
       <form on:submit|preventDefault={handleLogin} class="space-y-4">
         <div>
-          <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Email</label>
-          <input 
+          <label for="login-email" class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Email</label>
+          <input id="login-email"
             type="email" 
             bind:value={loginEmail}
             required
@@ -175,8 +159,8 @@
         </div>
 
         <div>
-          <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Password</label>
-          <input 
+          <label for="login-password" class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Password</label>
+          <input id="login-password"
             type="password" 
             bind:value={loginPassword}
             required
@@ -226,15 +210,7 @@
             <LayoutDashboard class="w-4 h-4" /> Dashboard
           </button>
 
-          <button 
-            on:click={() => activeTab = 'tools'}
-            class="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all
-              {activeTab === 'tools' ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-600/20' : 'text-slate-400 hover:text-white hover:bg-slate-900'}"
-          >
-            <Wrench class="w-4 h-4" /> Open Source Tools
-          </button>
-
-          <button 
+          <button
             on:click={() => activeTab = 'mcps'}
             class="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all
               {activeTab === 'mcps' ? 'bg-purple-600 text-white shadow-lg shadow-purple-600/20' : 'text-slate-400 hover:text-white hover:bg-slate-900'}"
@@ -242,15 +218,7 @@
             <Cpu class="w-4 h-4" /> MCP Integrations
           </button>
 
-          <button 
-            on:click={() => activeTab = 'third_party'}
-            class="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all
-              {activeTab === 'third_party' ? 'bg-amber-600 text-white shadow-lg shadow-amber-600/20' : 'text-slate-400 hover:text-white hover:bg-slate-900'}"
-          >
-            <Network class="w-4 h-4" /> 3rd Party APIs
-          </button>
-
-          <button 
+          <button
             on:click={() => activeTab = 'credentials'}
             class="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all
               {activeTab === 'credentials' ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/20' : 'text-slate-400 hover:text-white hover:bg-slate-900'}"
@@ -322,12 +290,8 @@
       <main class="flex-1 p-6 md:p-8 max-w-7xl w-full mx-auto overflow-y-auto">
         {#if activeTab === 'dashboard'}
           <Dashboard {stats} onRefresh={fetchAllData} onNavigate={(tab) => activeTab = tab} />
-        {:else if activeTab === 'tools'}
-          <ToolRegistry tools={toolsList} {token} onRefresh={fetchAllData} />
         {:else if activeTab === 'mcps'}
           <MCPServers mcps={mcpsList} {token} onRefresh={fetchAllData} />
-        {:else if activeTab === 'third_party'}
-          <ThirdPartyAPIs apis={apisList} {token} onRefresh={fetchAllData} />
         {:else if activeTab === 'credentials'}
           <ClientCredentials credentials={credentialsList} {token} onRefresh={fetchAllData} />
         {:else if activeTab === 'users'}

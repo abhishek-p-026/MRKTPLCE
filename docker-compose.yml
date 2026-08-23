@@ -10,7 +10,10 @@ services:
     environment:
       - PROJECT_NAME=${PROJECT_NAME:-Agent Orchestration Admin Platform}
       - SECRET_KEY=${SECRET_KEY:-secret-key-change-this-in-production-agent-mrktplc-2026}
-      - DATABASE_URL=${DATABASE_URL_ADMIN:-sqlite+aiosqlite:///./data/agent_admin.db}
+      # Control-plane DB (users, tools, mcp_servers, third_party_apis, client_credentials)
+      - DATABASE_URL=${DATABASE_URL_ADMIN:-sqlite+aiosqlite:////app/backend/agent_admin.db}
+      # Data-plane DB (provider_connections, client_mcp_access)
+      - DATABASE_URL_CLIENT=${DATABASE_URL_CLIENT:-sqlite+aiosqlite:////app/backend/agent_client.db}
       - ENCRYPTION_KEY=${ENCRYPTION_KEY:-}
       - CORS_ORIGINS=${CORS_ORIGINS:-["http://localhost:5173","http://127.0.0.1:5173","http://localhost:5174","http://127.0.0.1:5174","http://localhost:3000","http://localhost:8000","http://localhost:8001"]}
       - PROVIDER_OAUTH_REDIRECT_URI=${PROVIDER_OAUTH_REDIRECT_URI:-http://localhost:8001/api/v1/client/providers/callback}
@@ -26,8 +29,9 @@ services:
       - AZURE_OPENAI_API_KEY=${AZURE_OPENAI_API_KEY:-}
     volumes:
       - ./backend:/app/backend
-      - sqlite_data:/app/backend/admin/data
       - ./mcp-servers:/mcp-servers
+      - ./workspace:/workspace
+      - ${HOME:-~}:${HOME:-/root}
       - /var/run/docker.sock:/var/run/docker.sock
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -82,7 +86,10 @@ services:
     environment:
       - PROJECT_NAME=${PROJECT_NAME_CLIENT:-Agent Client Gateway API}
       - SECRET_KEY=${SECRET_KEY:-secret-key-change-this-in-production-agent-mrktplc-2026}
-      - DATABASE_URL=${DATABASE_URL_CLIENT:-sqlite+aiosqlite:///../admin/data/agent_admin.db}
+      # Control-plane DB — the client backend reads MCPServer/ClientCredential from it.
+      - DATABASE_URL=${DATABASE_URL_ADMIN:-sqlite+aiosqlite:////app/backend/agent_admin.db}
+      # Data-plane DB — per-client runtime state (provider_connections, client_mcp_access).
+      - DATABASE_URL_CLIENT=${DATABASE_URL_CLIENT:-sqlite+aiosqlite:////app/backend/agent_client.db}
       - ENCRYPTION_KEY=${ENCRYPTION_KEY:-}
       - CORS_ORIGINS=${CORS_ORIGINS:-["http://localhost:5173","http://127.0.0.1:5173","http://localhost:5174","http://127.0.0.1:5174","http://localhost:3000","http://localhost:8000","http://localhost:8001"]}
       - PROVIDER_OAUTH_REDIRECT_URI=${PROVIDER_OAUTH_REDIRECT_URI:-http://localhost:8001/api/v1/client/providers/callback}
@@ -98,8 +105,9 @@ services:
       - AZURE_OPENAI_API_KEY=${AZURE_OPENAI_API_KEY:-}
     volumes:
       - ./backend:/app/backend
-      - sqlite_data:/app/backend/admin/data
       - ./mcp-servers:/mcp-servers
+      - ./workspace:/workspace
+      - ${HOME:-~}:${HOME:-/root}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -125,5 +133,27 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
-volumes:
-  sqlite_data:
+  # Prints the ready-to-open URLs once everything is up, then exits. The
+  # frontends are nginx-served static builds, so nothing else in this stack
+  # announces where to point your browser.
+  startup_banner:
+    image: alpine:3.20
+    container_name: mrktplc_startup_banner
+    depends_on:
+      - admin_frontend
+      - client_frontend
+    restart: "no"
+    command: >
+      sh -c "
+      echo '';
+      echo '================================================';
+      echo '   MRKTPLCE is ready! Open in your browser:';
+      echo '================================================';
+      echo '  Admin Frontend    -> http://localhost:5173';
+      echo '  Client Frontend   -> http://localhost:5174';
+      echo '  Admin Backend API -> http://localhost:8000/docs';
+      echo '  Client Backend API-> http://localhost:8001/docs';
+      echo '  WhatsApp Bridge   -> http://localhost:8080';
+      echo '================================================';
+      echo '';
+      "

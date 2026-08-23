@@ -1,7 +1,6 @@
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import List, Optional
-import os
 from pathlib import Path
 
 # Project root = backend/admin/app/core/ -> 4 levels up. Ensures .env is read
@@ -20,7 +19,12 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 24 hours
 
     # Database: SQLite by default for development (PostgreSQL compatible)
-    DATABASE_URL: str = "sqlite+aiosqlite:///./agent_admin.db"
+    # Control-plane DB (users, tools, mcp_servers, third_party_apis, client_credentials).
+    # Both backends read this — the client backend reads MCPServer/ClientCredential from it.
+    DATABASE_URL: str = "sqlite+aiosqlite:////app/backend/agent_admin.db"
+    # Data-plane DB (provider_connections, client_mcp_access — per-client runtime state).
+    # Both backends import the same database.py, so both read this setting.
+    DATABASE_URL_CLIENT: str = "sqlite+aiosqlite:////app/backend/agent_client.db"
 
     # CORS
     CORS_ORIGINS: List[str] = [

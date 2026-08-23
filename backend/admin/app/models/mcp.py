@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional
-from sqlalchemy import String, Text, Boolean, DateTime, Enum as SQLEnum, JSON
+from sqlalchemy import String, Text, DateTime, Enum as SQLEnum, JSON
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 
@@ -32,6 +32,7 @@ class MCPServer(Base):
     config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     env_vars: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     capabilities: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)  # e.g. {"tools": [...], "prompts": [...], "resources": [...]}
+    orchestration_metadata: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     status: Mapped[MCPServerStatus] = mapped_column(SQLEnum(MCPServerStatus), default=MCPServerStatus.ACTIVE, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))

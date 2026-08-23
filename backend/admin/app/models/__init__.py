@@ -5,6 +5,7 @@ from app.models.third_party_api import ThirdPartyAPI, AuthType, ThirdPartyAPISta
 from app.models.client_credential import ClientCredential, generate_client_api_key
 from app.models.provider_connection import ProviderConnection
 from app.models.client_mcp_access import ClientMCPAccess
+from app.models.chat import ChatThread, ChatMessage
 
 __all__ = [
     "User", "UserRole",
@@ -14,4 +15,5 @@ __all__ = [
     "ClientCredential", "generate_client_api_key",
     "ProviderConnection",
     "ClientMCPAccess",
+    "ChatThread", "ChatMessage",
 ]

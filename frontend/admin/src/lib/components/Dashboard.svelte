@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte';
-  import { Users, Wrench, Network, Cpu, Key, CheckCircle2, RefreshCw, Zap } from '@lucide/svelte';
+  import { Users, Cpu, Key, CheckCircle2, RefreshCw, Zap } from '@lucide/svelte';
 
   export let stats = {
     users: { total: 0 },
@@ -36,7 +36,7 @@
           </span>
         </h1>
         <p class="mt-2 text-slate-300 text-sm md:text-base max-w-2xl">
-          Manage Open Source Tools, Model Context Protocol (MCP) integrations, 3rd Party APIs, and Client Credentials from a single unified control plane.
+          Manage Model Context Protocol (MCP) integrations and Client Credentials from a single unified control plane.
         </p>
       </div>
 
@@ -52,10 +52,10 @@
   </div>
 
   <!-- Metric Cards Grid -->
-  <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+  <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
     <!-- Users Card -->
     <div 
-      on:click={() => onNavigate('users')}
+      role="button" tabindex="0" on:keydown={(e) => e.key === "Enter" && onNavigate("users")} on:click={() => onNavigate('users')}
       class="group cursor-pointer bg-slate-900/70 border border-slate-800 hover:border-indigo-500/50 p-5 rounded-2xl transition-all duration-200 hover:shadow-xl hover:shadow-indigo-500/5 hover:-translate-y-0.5"
     >
       <div class="flex items-center justify-between">
@@ -70,26 +70,9 @@
       </div>
     </div>
 
-    <!-- Open Source Tools Card -->
-    <div 
-      on:click={() => onNavigate('tools')}
-      class="group cursor-pointer bg-slate-900/70 border border-slate-800 hover:border-emerald-500/50 p-5 rounded-2xl transition-all duration-200 hover:shadow-xl hover:shadow-emerald-500/5 hover:-translate-y-0.5"
-    >
-      <div class="flex items-center justify-between">
-        <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Open Tools</span>
-        <div class="p-2.5 rounded-xl bg-emerald-500/10 text-emerald-400 group-hover:bg-emerald-500 group-hover:text-white transition-colors">
-          <Wrench class="w-5 h-5" />
-        </div>
-      </div>
-      <div class="mt-4">
-        <span class="text-3xl font-extrabold text-white tracking-tight">{stats.tools.total}</span>
-        <p class="text-xs text-slate-400 mt-1">Python & Docker tools</p>
-      </div>
-    </div>
-
     <!-- MCP Servers Card -->
     <div 
-      on:click={() => onNavigate('mcps')}
+      role="button" tabindex="0" on:keydown={(e) => e.key === "Enter" && onNavigate("mcps")} on:click={() => onNavigate('mcps')}
       class="group cursor-pointer bg-slate-900/70 border border-slate-800 hover:border-purple-500/50 p-5 rounded-2xl transition-all duration-200 hover:shadow-xl hover:shadow-purple-500/5 hover:-translate-y-0.5"
     >
       <div class="flex items-center justify-between">
@@ -104,26 +87,9 @@
       </div>
     </div>
 
-    <!-- 3rd Party APIs Card -->
-    <div 
-      on:click={() => onNavigate('third_party')}
-      class="group cursor-pointer bg-slate-900/70 border border-slate-800 hover:border-amber-500/50 p-5 rounded-2xl transition-all duration-200 hover:shadow-xl hover:shadow-amber-500/5 hover:-translate-y-0.5"
-    >
-      <div class="flex items-center justify-between">
-        <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">3rd Party APIs</span>
-        <div class="p-2.5 rounded-xl bg-amber-500/10 text-amber-400 group-hover:bg-amber-500 group-hover:text-white transition-colors">
-          <Network class="w-5 h-5" />
-        </div>
-      </div>
-      <div class="mt-4">
-        <span class="text-3xl font-extrabold text-white tracking-tight">{stats.third_party_apis.total}</span>
-        <p class="text-xs text-slate-400 mt-1">OpenAI, Gemini & Custom</p>
-      </div>
-    </div>
-
     <!-- Client Credentials Card -->
     <div 
-      on:click={() => onNavigate('credentials')}
+      role="button" tabindex="0" on:keydown={(e) => e.key === "Enter" && onNavigate("credentials")} on:click={() => onNavigate('credentials')}
       class="group cursor-pointer bg-slate-900/70 border border-slate-800 hover:border-blue-500/50 p-5 rounded-2xl transition-all duration-200 hover:shadow-xl hover:shadow-blue-500/5 hover:-translate-y-0.5"
     >
       <div class="flex items-center justify-between">
@@ -145,41 +111,19 @@
       <Zap class="w-5 h-5 text-amber-400" />
       Quick Admin Actions
     </h2>
-    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-      <button 
-        on:click={() => onNavigate('tools')}
-        class="flex items-center gap-3 p-4 bg-slate-800/60 hover:bg-slate-800 border border-slate-700/60 rounded-xl text-left transition-colors"
-      >
-        <Wrench class="w-6 h-6 text-emerald-400" />
-        <div>
-          <div class="text-sm font-semibold text-white">Add Open Source Tool</div>
-          <div class="text-xs text-slate-400">Register new Python/Docker script</div>
-        </div>
-      </button>
-
-      <button 
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+      <button
         on:click={() => onNavigate('mcps')}
         class="flex items-center gap-3 p-4 bg-slate-800/60 hover:bg-slate-800 border border-slate-700/60 rounded-xl text-left transition-colors"
       >
         <Cpu class="w-6 h-6 text-purple-400" />
         <div>
           <div class="text-sm font-semibold text-white">Configure MCP Server</div>
-          <div class="text-xs text-slate-400">Add stdio/sse protocol server</div>
+          <div class="text-xs text-slate-400">Add a remote/local MCP server</div>
         </div>
       </button>
 
-      <button 
-        on:click={() => onNavigate('third_party')}
-        class="flex items-center gap-3 p-4 bg-slate-800/60 hover:bg-slate-800 border border-slate-700/60 rounded-xl text-left transition-colors"
-      >
-        <Network class="w-6 h-6 text-amber-400" />
-        <div>
-          <div class="text-sm font-semibold text-white">Add 3rd Party API</div>
-          <div class="text-xs text-slate-400">Configure LLM / Search API Keys</div>
-        </div>
-      </button>
-
-      <button 
+      <button
         on:click={() => onNavigate('credentials')}
         class="flex items-center gap-3 p-4 bg-slate-800/60 hover:bg-slate-800 border border-slate-700/60 rounded-xl text-left transition-colors"
       >

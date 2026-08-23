@@ -12,12 +12,15 @@ from app.models.client_mcp_access import ClientMCPAccess
 
 
 async def get_mcp_access(
-    db: AsyncSession,
+    client_db: AsyncSession,
     client_credential_id: int,
     mcp_id: int,
 ) -> bool:
-    """Return whether a client currently has access to an MCP (default True)."""
-    result = await db.execute(
+    """Return whether a client currently has access to an MCP (default True).
+
+    ``client_db`` is the data-plane session (→ agent_client.db).
+    """
+    result = await client_db.execute(
         select(ClientMCPAccess).where(
             ClientMCPAccess.client_credential_id == client_credential_id,
             ClientMCPAccess.mcp_id == mcp_id,
@@ -28,13 +31,16 @@ async def get_mcp_access(
 
 
 async def set_mcp_access(
-    db: AsyncSession,
+    client_db: AsyncSession,
     client_credential_id: int,
     mcp_id: int,
     enabled: bool,
 ) -> None:
-    """Enable/disable an MCP for a client. Enabling removes the row (default state)."""
-    result = await db.execute(
+    """Enable/disable an MCP for a client. Enabling removes the row (default state).
+
+    ``client_db`` is the data-plane session (→ agent_client.db).
+    """
+    result = await client_db.execute(
         select(ClientMCPAccess).where(
             ClientMCPAccess.client_credential_id == client_credential_id,
             ClientMCPAccess.mcp_id == mcp_id,
@@ -43,10 +49,10 @@ async def set_mcp_access(
     row = result.scalar_one_or_none()
     if enabled:
         if row:
-            await db.delete(row)
+            await client_db.delete(row)
     else:
         if not row:
-            db.add(
+            client_db.add(
                 ClientMCPAccess(
                     client_credential_id=client_credential_id,
                     mcp_id=mcp_id,
@@ -55,4 +61,4 @@ async def set_mcp_access(
             )
         else:
             row.enabled = False
-    await db.commit()
+    await client_db.commit()
