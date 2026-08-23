@@ -172,11 +172,43 @@ async def discover_mcp_capabilities(
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"MCP discovery failed: {e}")
 
+    # Generate orchestration metadata via LLM for the preview (even for transient servers)
+    metadata_to_save = server.orchestration_metadata
+    if not metadata_to_save:
+        from app.services.nlp.llm_client import _llm_json
+        from app.services.nlp.prompts import render_orchestration_generation_prompt
+        import json
+        
+        prompt = render_orchestration_generation_prompt(
+            server.name, server.description, json.dumps(caps)[:2000]
+        )
+        try:
+            metadata = await _llm_json([
+                {"role": "system", "content": "You are a technical analyst. Output ONLY valid JSON matching the exact requested schema."},
+                {"role": "user", "content": prompt}
+            ])
+            if isinstance(metadata, dict):
+                metadata_to_save = metadata
+        except Exception as ex:
+            import logging
+            logging.getLogger(__name__).warning("Failed to auto-generate orchestration metadata: %s", ex)
+            metadata_to_save = {}
+
     # Persist discovered capabilities onto a stored server (skip transient id=0).
     if server.id and server.id > 0:
-        server.capabilities = caps
+        from sqlalchemy import update
+        await db.execute(
+            update(MCPServer)
+            .where(MCPServer.id == server.id)
+            .values(capabilities=caps, orchestration_metadata=metadata_to_save)
+        )
         await db.commit()
 
-    return {"status": "discovered", "transport_type": server.transport_type, "capabilities": caps}
+    return {
+        "status": "discovered", 
+        "transport_type": server.transport_type, 
+        "capabilities": caps,
+        "orchestration_metadata": metadata_to_save
+    }
 
 

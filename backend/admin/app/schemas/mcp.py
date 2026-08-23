@@ -13,6 +13,7 @@ class MCPBase(BaseModel):
     config: Dict[str, Any] = {}
     env_vars: Dict[str, str] = {}
     capabilities: Dict[str, Any] = {}
+    orchestration_metadata: Dict[str, Any] = {}
     status: MCPServerStatus = MCPServerStatus.ACTIVE
 
 class MCPCreate(MCPBase):
@@ -28,6 +29,7 @@ class MCPUpdate(BaseModel):
     config: Optional[Dict[str, Any]] = None
     env_vars: Optional[Dict[str, str]] = None
     capabilities: Optional[Dict[str, Any]] = None
+    orchestration_metadata: Optional[Dict[str, Any]] = None
     status: Optional[MCPServerStatus] = None
 
 class MCPResponse(MCPBase):

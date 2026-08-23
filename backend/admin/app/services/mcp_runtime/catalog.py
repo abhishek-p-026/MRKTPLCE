@@ -74,7 +74,9 @@ async def call_tool(
     transport connection.
     """
     async def _do(session: ClientSession):
+        started = time.monotonic()
         result = await session.call_tool(tool_name, arguments or {})
+        duration_ms = round((time.monotonic() - started) * 1000, 1)
         content_parts = []
         for block in (result.content or []):
             # Each content block is a typed model (TextContent, ImageContent, ...).
@@ -84,10 +86,10 @@ async def call_tool(
             else:
                 content_parts.append({"type": getattr(block, "type", "unknown"), "data": block.model_dump()})
         logger.info(
-            "mcp id=%s call_tool=%s args=%s -> %d block(s) isError=%s",
+            "mcp id=%s call_tool=%s args=%s -> %d block(s) isError=%s duration_ms=%s",
             server.id, tool_name,
             json.dumps(arguments or {}, ensure_ascii=False, default=str)[:300],
-            len(content_parts), bool(getattr(result, "is_error", False)),
+            len(content_parts), bool(getattr(result, "is_error", False)), duration_ms,
         )
         return {
             "content": content_parts,

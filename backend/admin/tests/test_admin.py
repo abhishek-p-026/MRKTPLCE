@@ -73,13 +73,7 @@ async def test_client_credential_flow():
         assert cred_res.status_code == 201
         client_key = cred_res.json()["api_key_raw"]
         assert client_key.startswith("mrktplc_ck_")
-
-        # 3. Client uses issued key to authenticate at Client Gateway
-        client_headers = {"X-Client-Key": client_key}
-        verify_res = await ac.post("/api/v1/client/auth/verify", headers=client_headers)
-        assert verify_res.status_code == 200
-        assert verify_res.json()["status"] == "valid"
-
-        # 4. Client lists available tools
-        tools_res = await ac.get("/api/v1/client/tools", headers=client_headers)
-        assert tools_res.status_code == 200
+        # NOTE: The old steps 3-4 verified the issued key against the
+        # admin-mounted /api/v1/client/* gateway. That duplicate gateway was
+        # removed — the sole client gateway now runs in backend/client (port
+        # 8001), so key verification against it is exercised there instead.

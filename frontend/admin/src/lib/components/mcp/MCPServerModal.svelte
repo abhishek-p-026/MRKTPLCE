@@ -18,6 +18,7 @@
   export let formAuthorizeUrl = "";
   export let formTokenUrl = "";
   export let formScope = "";
+  export let formOrchestrationMetadata = "{}";
 
   export let credFields = [];
   export let formEnvVarsJson = "{}";
@@ -211,6 +212,18 @@
         </p>
       </div>
     {/if}
+
+    <div>
+      <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Orchestration Metadata (Auto-generated via LLM)</label>
+      <textarea
+        bind:value={formOrchestrationMetadata}
+        rows="4"
+        class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-xs font-mono text-emerald-300 focus:outline-none focus:border-purple-500"
+      ></textarea>
+      <p class="mt-1 text-[11px] text-slate-500">
+        Leave empty on creation to have the backend LLM auto-generate an <code class="text-emerald-300">agent_persona</code> and <code class="text-emerald-300">routing_rules</code> automatically based on discovered tools. After saving, you can review and tweak the generated JSON here to fine-tune how the multi-agent router invokes this server.
+      </p>
+    </div>
 
     <!-- What the client will be asked for -->
     <div class="p-3 bg-slate-950/40 border border-slate-800 rounded-xl">

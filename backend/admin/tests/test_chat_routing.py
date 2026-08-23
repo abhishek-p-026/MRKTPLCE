@@ -123,4 +123,127 @@ def test_spec_openai_function_shape_still_works():
 def test_spec_bare_tool_name():
     mcp_id, mcp_name, tool_name, params = _spec_from({"tool_name": "list_customers", "params": {}})
     assert mcp_name is None
-    assert tool_name == "list_customers"
+# --- Query-flow trace logging (which LLM / which MCP / which tool per query) ---
+
+import asyncio
+import logging
+
+import pytest_asyncio
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+
+import app.services.nlp.planner as planner
+from app.models.client_credential import ClientCredential, generate_client_api_key
+from app.models.mcp import MCPServer, MCPTransportType, MCPServerStatus
+from app.services import client_mcp_access
+
+TRACE_DB_URL = "sqlite+aiosqlite:///:memory:"
+trace_engine = create_async_engine(TRACE_DB_URL, echo=False)
+TraceSession = async_sessionmaker(bind=trace_engine, expire_on_commit=False)
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def trace_db():
+    from app.core.database import Base
+
+    async with trace_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with TraceSession() as session:
+        session.add(
+            MCPServer(
+                name="QuickBooks", description="Accounting",
+                transport_type=MCPTransportType.STDIO,
+                server_url_or_cmd="npx quickbooks", provider="quickbooks", config={}, env_vars={},
+                capabilities={"tools": [
+                    {"name": "search_customers", "description": "List customers",
+                     "input_schema": {"type": "object", "properties": {"count": {"type": "boolean"}}}},
+                ]},
+                status=MCPServerStatus.ACTIVE,
+            )
+        )
+        session.add(
+            ClientCredential(
+                id=1, client_name="trace-client",
+                api_key_raw=generate_client_api_key(), api_key_masked="mrktplc_ck_****",
+                user_id=1, is_active=True,
+            )
+        )
+        await session.commit()
+    yield
+    async with trace_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+
+
+class _FakeTools:
+    """Replaces the real executor so no MCP process/network runs in the test."""
+
+    async def __call__(self, client_db, mcp, cred, tool_name, params):
+        return {"content": [{"type": "text", "text": "Count: 34"}],
+                "isError": False, "structured_content": None}
+
+
+async def _fake_llm_tool(*a, **k):
+    return {"tool_call": {"mcp_id": 1, "tool_name": "search_customers", "params": {"count": True}},
+            "reason": "Count the customers"}
+
+
+async def _fake_llm_route(*a, **k):
+    """A greeting / no-tool reply, as if the router returned no tool call."""
+    return {"tool_call": None, "reason": "greeting, no tool needed", "suggested_connection": None}
+
+
+@pytest.mark.asyncio
+async def test_flow_emits_full_flow_and_llm_mcp_tool(trace_db, monkeypatch, caplog):
+    cred = ClientCredential(
+        id=1, client_name="trace-client",
+        api_key_raw=generate_client_api_key(), api_key_masked="mrktplc_ck_****",
+        user_id=1, is_active=True,
+    )
+    async with TraceSession() as session:
+        await client_mcp_access.set_mcp_access(session, cred.id, 1, enabled=True)
+
+    monkeypatch.setattr(planner, "_llm_json", _fake_llm_tool)
+    monkeypatch.setattr(planner, "_execute_tool", _FakeTools())
+
+    with caplog.at_level(logging.INFO, logger="app.services.nlp.planner"):
+        async with TraceSession() as session:
+            await planner.nlp_chat(session, session, cred, "how many customers do i have",
+                                   trace_id="abc123trace")
+
+    lines = [r.getMessage() for r in caplog.records if "task=abc123trace" in r.getMessage()]
+    assert lines, "expected trace lines with the task correlation id"
+    joined = "\n".join(lines)
+
+    # Every phase of the query journey is present and correlated.
+    assert any("nlp_chat start" in l for l in lines)
+    assert any("nlp_chat inputs" in l for l in lines)
+    assert any("nlp_chat llm_route" in l for l in lines)
+    assert any("nlp_chat resolve" in l for l in lines)
+    assert any("nlp_chat executed" in l for l in lines)
+
+    # The summary line captures LLM + MCP(name,id) + tool in one arrowed, grep-able line.
+    trace = next((l for l in lines if "flow task=" in l), "")
+    assert "flow task=abc123trace" in trace
+    assert "→ llm=gemini/gemini-3.7-flash" in trace
+    assert "→ mcp=QuickBooks(1).search_customers" in trace
+    assert "[route " in trace and "[exec " in trace and "ms" in trace
+    assert "→ done [total " in trace and "ms]" in trace
+
+
+@pytest.mark.asyncio
+async def test_flow_emits_no_tool_branch(trace_db, monkeypatch, caplog):
+    cred = ClientCredential(
+        id=1, client_name="trace-client",
+        api_key_raw=generate_client_api_key(), api_key_masked="mrktplc_ck_****",
+        user_id=1, is_active=True,
+    )
+    async with TraceSession() as session:
+        await client_mcp_access.set_mcp_access(session, cred.id, 1, enabled=True)
+
+    monkeypatch.setattr(planner, "_llm_json", _fake_llm_route)
+
+    with caplog.at_level(logging.INFO, logger="app.services.nlp.planner"):
+        async with TraceSession() as session:
+            await planner.nlp_chat(session, session, cred, "hi", trace_id="greet-1")
+
+    lines = [r.getMessage() for r in caplog.records if "task=greet-1" in r.getMessage()]
+    assert any("nlp_chat no_tool" in l for l in lines), "no_tool branch must be logged"

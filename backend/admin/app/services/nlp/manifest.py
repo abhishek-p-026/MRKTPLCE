@@ -108,6 +108,7 @@ def _build_manifest(mcps: list[MCPServer]) -> list[dict]:
             "mcp_id": mcp.id,
             "mcp_name": mcp.name,
             "transport_type": mcp.transport_type,
+            "orchestration_metadata": mcp.orchestration_metadata or {},
             "tools": entry_tools,
         })
     return manifest

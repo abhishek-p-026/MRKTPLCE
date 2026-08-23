@@ -33,6 +33,7 @@
   let formAuthorizeUrl = "";
   let formTokenUrl = "";
   let formScope = "";
+  let formOrchestrationMetadata = "{}";
 
   let mcpJsonInput = "";
   let mcpJsonError = "";
@@ -83,6 +84,7 @@
     formAuthorizeUrl = "";
     formTokenUrl = "";
     formScope = "";
+    formOrchestrationMetadata = "{}";
     credFields = [];
     formEnvVarsJson = "{}";
     mcpJsonInput = "";
@@ -104,6 +106,7 @@
     formUrlOrCmd = m.server_url_or_cmd || "";
     formStatus = m.status || "active";
     formEnvVarsJson = JSON.stringify(m.env_vars || {}, null, 2);
+    formOrchestrationMetadata = JSON.stringify(m.orchestration_metadata || {}, null, 2);
     
     const cfg = m.config || {};
     formAuthType = cfg.auth_scheme || "none";
@@ -359,6 +362,9 @@
         return;
       }
       discoverResult = { ok: true, tools: (data.capabilities?.tools || []).map(t => t.name) };
+      if (data.orchestration_metadata && Object.keys(data.orchestration_metadata).length > 0) {
+        formOrchestrationMetadata = JSON.stringify(data.orchestration_metadata, null, 2);
+      }
     } catch (err) {
       discoverResult = { ok: false, detail: err.message };
     } finally {
@@ -383,6 +389,11 @@
       let parsedEnv = {};
       if (isStdio && formEnvVarsJson.trim()) {
         try { parsedEnv = JSON.parse(formEnvVarsJson); } catch (e) { throw new Error("Invalid Env Vars JSON"); }
+      }
+
+      let parsedOrchestrationMetadata = {};
+      if (formOrchestrationMetadata.trim()) {
+        try { parsedOrchestrationMetadata = JSON.parse(formOrchestrationMetadata); } catch (e) { throw new Error("Invalid Orchestration Metadata JSON"); }
       }
 
       const cleanCredFields = credFields
@@ -449,6 +460,7 @@
         config,
         env_vars: isStdio ? parsedEnv : {},
         capabilities: {},
+        orchestration_metadata: parsedOrchestrationMetadata,
         status: formStatus,
       };
 
@@ -553,6 +565,7 @@
   bind:formAuthorizeUrl
   bind:formTokenUrl
   bind:formScope
+  bind:formOrchestrationMetadata
   bind:credFields
   bind:formEnvVarsJson
   bind:mcpJsonInput

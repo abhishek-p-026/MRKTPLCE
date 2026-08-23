@@ -1,4 +1,6 @@
 """MCP catalog + per-client connect/disconnect/discover/call endpoints."""
+import json
+import logging
 from typing import Any, Dict
 
 import httpx
@@ -188,7 +190,31 @@ async def discover_mcp(
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"MCP discovery failed: {e}")
     # Cache discovered tools on the control-plane MCPServer row (→ agent_admin.db).
+    # Also generate/persist orchestration_metadata via LLM so the orchestrator has a
+    # tool-schema snapshot — mirrors the logic previously duplicated in the admin
+    # gateway's client_discover_mcp (now the single source of truth lives here).
+    metadata_to_save = mcp.orchestration_metadata
+    if not metadata_to_save:
+        from app.services.nlp.llm_client import _llm_json
+        from app.services.nlp.prompts import render_orchestration_generation_prompt
+
+        prompt = render_orchestration_generation_prompt(
+            mcp.name, mcp.description, json.dumps(caps)[:2000]
+        )
+        try:
+            metadata = await _llm_json([
+                {"role": "system", "content": "You are a technical analyst. Output ONLY valid JSON matching the exact requested schema."},
+                {"role": "user", "content": prompt}
+            ])
+            if isinstance(metadata, dict):
+                metadata_to_save = metadata
+        except Exception as ex:  # noqa: BLE001
+            logging.getLogger(__name__).warning(
+                "Failed to auto-generate orchestration metadata for mcp id=%s: %s", mcp.id, ex
+            )
+
     mcp.capabilities = caps
+    mcp.orchestration_metadata = metadata_to_save or {}
     await db.commit()
     return {"status": "discovered", "transport_type": mcp.transport_type, "capabilities": caps}
 

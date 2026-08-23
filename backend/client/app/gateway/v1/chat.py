@@ -8,6 +8,8 @@ polling.
 """
 from typing import Any, Dict
 
+import uuid
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,13 +50,18 @@ async def nlp_chat_endpoint(
         raise HTTPException(status_code=404, detail=str(exc))
     await add_message(client_db, cred.id, thread_id, "user", message)
 
+    # Correlation key for the whole query flow (input → planner → LLM → MCP →
+    # response): every log line from this turn carries this id as ``task=...``
+    # so `docker compose logs client_backend | grep <task_id>` shows the full journey.
+    trace_id = uuid.uuid4().hex
+
     async def _run():
         # Open both sessions manually (this route doesn't use Depends): the
         # control-plane session (MCPServer reads) + the data-plane session
         # (ProviderConnection reads + token refresh), per the two-engine split.
         async with AsyncSessionLocal() as session, ClientSessionLocal() as client_session:
             try:
-                result = await nlp_chat(session, client_session, cred, message)
+                result = await nlp_chat(session, client_session, cred, message, trace_id=trace_id)
             except Exception as exc:  # noqa: BLE001 — persist the failure for history
                 await add_message(client_session, cred.id, thread_id, "error", str(exc))
                 raise
@@ -70,7 +77,7 @@ async def nlp_chat_endpoint(
             )
             return result
 
-    task = await submit_chat_task(_run, owner_id=cred.id)
+    task = await submit_chat_task(_run, owner_id=cred.id, trace_id=trace_id)
     return {"task_id": task.task_id, "status": task.status, "thread_id": thread_id}
 
 

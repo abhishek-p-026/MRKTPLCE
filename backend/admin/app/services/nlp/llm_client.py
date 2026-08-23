@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any
 
 import httpx
@@ -15,6 +16,16 @@ import httpx
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+def _llm_ident() -> str:
+    """Human-readable ``<provider>/<model>`` for per-query trace logging.
+
+    Reads the live ``settings`` values so multi-model setups (swapping
+    ``LLM_PROVIDER`` / ``LLM_MODEL``) are reflected automatically on every
+    query's ``flow`` line without code changes.
+    """
+    return f"{settings.LLM_PROVIDER}/{settings.LLM_MODEL}"
 
 
 class ChatError(Exception):
@@ -53,12 +64,14 @@ async def _llm_chat(
     }
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
+    started = time.monotonic()
     try:
         async with httpx.AsyncClient(timeout=settings.LLM_TIMEOUT) as client:
             resp = await client.post(url, headers=_chat_headers(), json=payload)
     except httpx.HTTPError as e:
         raise ChatError(f"LLM request failed: {e}") from e
 
+    duration_ms = round((time.monotonic() - started) * 1000, 1)
     if resp.status_code >= 400:
         detail = resp.text[:500]
         raise ChatError(f"LLM returned {resp.status_code}: {detail}")
@@ -76,6 +89,10 @@ async def _llm_chat(
     content = msg.get("content")
     if not content:
         content = msg.get("reasoning_content") or msg.get("reasoning") or ""
+    logger.info(
+        "llm request model=%s json_mode=%s duration_ms=%s",
+        settings.LLM_MODEL, json_mode, duration_ms,
+    )
     return content or ""
 
 

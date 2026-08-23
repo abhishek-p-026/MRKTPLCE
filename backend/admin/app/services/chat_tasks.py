@@ -58,12 +58,16 @@ def _cleanup(now: float) -> None:
         _TASKS.pop(tid, None)
 
 
-async def submit(run: Callable[[], Awaitable[dict[str, Any]]], owner_id: int | None = None) -> ChatTask:
+async def submit(run: Callable[[], Awaitable[dict[str, Any]]], owner_id: int | None = None, trace_id: str | None = None) -> ChatTask:
     """Register a background task. ``run`` is a callable returning the coroutine
     that performs the actual chat work (with its own DB session).
-    ``owner_id`` is the client_credential_id that owns this task."""
+    ``owner_id`` is the client_credential_id that owns this task.
+    ``trace_id`` (default a fresh uuid) becomes the task id and the log
+    correlation key for the whole query flow (input → planner → LLM → MCP →
+    response). Pass the same value into ``nlp_chat`` so every downstream module
+    logs under one id."""
     _cleanup(time.time())
-    task = ChatTask(uuid.uuid4().hex, owner_id=owner_id)
+    task = ChatTask(trace_id or uuid.uuid4().hex, owner_id=owner_id)
     async with _TASKS_LOCK:
         _TASKS[task.task_id] = task
     asyncio.create_task(_execute(task, run()))
