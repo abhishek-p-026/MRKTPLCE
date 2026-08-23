@@ -8,6 +8,16 @@
   export let chatScrollEl = null;
   export let sendChatMessage = () => {};
   export let handleConnectSuggestion = () => {};
+
+  // Pretty-print a stored tool result: re-indent JSON when parseable,
+  // otherwise show the raw text as-is. Never truncates.
+  function pretty(v) {
+    if (v === null || v === undefined) return '';
+    if (typeof v === 'string') {
+      try { return JSON.stringify(JSON.parse(v), null, 2); } catch { return v; }
+    }
+    try { return JSON.stringify(v, null, 2); } catch { return String(v); }
+  }
 </script>
 
 <div class="flex-1 flex flex-col min-h-0 w-full h-full">
@@ -63,20 +73,47 @@
               {#if msg.tool_calls && msg.tool_calls.length}
                 <div class="mt-2.5 pt-2 border-t border-slate-800/60 space-y-1">
                   {#each msg.tool_calls as tc, i}
-                    <div class="text-[10px] font-mono text-slate-400 flex items-center gap-1.5">
-                      <span class="text-slate-500">#{i + 1}</span> ⚙️ {tc.mcp_name} → <span class="text-blue-400">{tc.tool_name}</span>
-                    </div>
+                    <details class="group">
+                      <summary class="text-[10px] font-mono text-slate-400 hover:text-slate-300 cursor-pointer flex items-center gap-1.5 select-none">
+                        <span class="text-slate-500">#{i + 1}</span>
+                        ⚙️ {tc.mcp_name} → <span class="text-blue-400">{tc.tool_name}</span>
+                        <span class="ml-auto text-slate-600 group-open:hidden">▸</span>
+                        <span class="ml-auto text-slate-600 hidden group-open:inline">▾</span>
+                      </summary>
+                      <div class="mt-1.5 space-y-1.5">
+                        <div>
+                          <div class="text-[9px] uppercase tracking-wider text-slate-500 mb-0.5">Parameters</div>
+                          <pre class="text-[10px] leading-relaxed text-amber-300/90 font-mono whitespace-pre-wrap break-all bg-slate-950/80 p-2 rounded-lg border border-slate-800/50 max-h-60 overflow-y-auto">{JSON.stringify(tc.params ?? {}, null, 2)}</pre>
+                        </div>
+                        {#if msg.tool_results && msg.tool_results[i] !== undefined && msg.tool_results[i] !== null}
+                          <div>
+                            <div class="text-[9px] uppercase tracking-wider text-slate-500 mb-0.5">Result</div>
+                            <pre class="text-[10px] leading-relaxed text-emerald-400 font-mono whitespace-pre-wrap break-all bg-slate-950/80 p-2 rounded-lg border border-slate-800/50 max-h-60 overflow-y-auto">{pretty(msg.tool_results[i])}</pre>
+                          </div>
+                        {/if}
+                      </div>
+                    </details>
                   {/each}
                 </div>
               {:else if msg.tool_call}
-                <div class="mt-2.5 pt-2 border-t border-slate-800/60 text-[10px] font-mono text-slate-400 flex items-center gap-1.5">
-                  ⚙️ {msg.tool_call.mcp_name} → <span class="text-blue-400">{msg.tool_call.tool_name}</span>
-                </div>
-              {/if}
-              {#if msg.tool_result}
-                <details class="mt-2">
-                  <summary class="text-[10px] text-slate-500 hover:text-slate-400 cursor-pointer transition-colors">Raw tool result ({msg.tool_calls?.length || 1} step{(msg.tool_calls?.length || 1) > 1 ? 's' : ''})</summary>
-                  <pre class="mt-1 text-[10px] text-emerald-400 font-mono whitespace-pre-wrap break-all max-h-40 overflow-y-auto bg-slate-950/80 p-2 rounded-lg border border-slate-800/50">{msg.tool_result}</pre>
+                <details class="group mt-2.5 pt-2 border-t border-slate-800/60">
+                  <summary class="text-[10px] font-mono text-slate-400 hover:text-slate-300 cursor-pointer flex items-center gap-1.5 select-none">
+                    ⚙️ {msg.tool_call.mcp_name} → <span class="text-blue-400">{msg.tool_call.tool_name}</span>
+                    <span class="ml-auto text-slate-600 group-open:hidden">▸</span>
+                    <span class="ml-auto text-slate-600 hidden group-open:inline">▾</span>
+                  </summary>
+                  <div class="mt-1.5 space-y-1.5">
+                    <div>
+                      <div class="text-[9px] uppercase tracking-wider text-slate-500 mb-0.5">Parameters</div>
+                      <pre class="text-[10px] leading-relaxed text-amber-300/90 font-mono whitespace-pre-wrap break-all bg-slate-950/80 p-2 rounded-lg border border-slate-800/50 max-h-60 overflow-y-auto">{JSON.stringify(msg.tool_call.params ?? {}, null, 2)}</pre>
+                    </div>
+                    {#if msg.tool_result}
+                      <div>
+                        <div class="text-[9px] uppercase tracking-wider text-slate-500 mb-0.5">Result</div>
+                        <pre class="text-[10px] leading-relaxed text-emerald-400 font-mono whitespace-pre-wrap break-all bg-slate-950/80 p-2 rounded-lg border border-slate-800/50 max-h-60 overflow-y-auto">{pretty(msg.tool_result)}</pre>
+                      </div>
+                    {/if}
+                  </div>
                 </details>
               {/if}
             </div>

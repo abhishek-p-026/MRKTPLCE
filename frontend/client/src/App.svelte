@@ -199,6 +199,7 @@
         text: m.content,
         tool_calls: m.tool_calls || [],
         tool_call: (m.tool_calls && m.tool_calls[0]) || null,
+        tool_results: m.tool_results || [],
         tool_result: (m.tool_results && m.tool_results.length) ? JSON.stringify(m.tool_results) : null,
         suggested_connection: m.suggested_connection || null
       }));
@@ -371,6 +372,7 @@
         text: result.reply || 'No response.',
         tool_calls: result.tool_calls || (result.tool_call ? [result.tool_call] : []),
         tool_call: result.tool_call || null,
+        tool_results: result.tool_results || [],
         tool_result: result.tool_result || null,
         suggested_connection: result.suggested_connection || null
       }];

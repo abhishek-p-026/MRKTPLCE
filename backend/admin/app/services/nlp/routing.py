@@ -87,25 +87,24 @@ def _spec_from(d: dict) -> tuple[Any, str | None, str, dict] | None:
     return d.get("mcp_id"), mcp_name, tool_name, _coerce_params(params) or {}
 
 
-def _normalize_tool_call(route: Any) -> dict | None:
-    """Accept every LLM output shape seen in the wild and return
-    {mcp_id, mcp_name, tool_name, params} or None.
+def _normalize_tool_calls(route: Any) -> list[dict]:
+    """Return ALL normalized tool calls from ``route``, in order.
+
+    Accepts every LLM output shape seen in the wild and returns a list of
+    ``{mcp_id, mcp_name, tool_name, params}`` dicts. Unlike
+    ``_normalize_tool_call`` (which returns only the first match), this is used
+    for multi-intent queries where the router emits one tool call per action
+    (``tool_calls`` array or a top-level list).
 
     Gemini is inconsistent across calls (and ignores the requested JSON schema),
     so this is a generic, recursive extractor rather than a shape-by-shape parser.
     Observed shapes include:
-    - {"tool_call": {"mcp_id":1, "tool_name":"x", "params":{}}}         (requested)
-    - {"tool_calls": [{"function": {"name":"x","arguments":{...}}}]}   (OpenAI)
-    - [{"tool_name":"x", "params":{}}]
-    - [{"name":"Excalidraw:create_view", "params":{...}}]               (qualified name)
-    - [{"call":"Excalidraw:read_me", "input":{}}]                       (string call)
-    - [{"call":{"mcp_id":7,"tool_name":"read_me","tool_params":{}}}]    (dict call)
-    - [{"call":{"integration":"Excalidraw","tool":"read_me","args":{}}}] (integration/tool)
+    - {\"tool_call\": {\"mcp_id\":1, \"tool_name\":\"x\", \"params\":{}}}
+    - {\"tool_calls\": [{\"function\": {\"name\":\"x\",\"arguments\":{...}}}]}
+    - [{\"tool_name\":\"x\", \"params\":{}}, {\"tool_name\":\"y\", \"params\":{}}]
+    - [{\"name\":\"Excalidraw:create_view\", \"params\":{...}}]
+    - [{\"call\":\"Excalidraw:read_me\", \"input\":{}}]
     """
-    if isinstance(route, dict) and route.get("tool_call") is None and "tool_call" in route:
-        # The LLM correctly followed the prompt instructions to return {"tool_call": null, "reason": "..."}
-        return None
-
     items: list[dict] = []
     if isinstance(route, dict):
         raw = route.get("tool_call")
@@ -121,14 +120,29 @@ def _normalize_tool_call(route: Any) -> dict | None:
     elif isinstance(route, list):
         items.extend(route)
 
+    out: list[dict] = []
     for item in items:
         if not isinstance(item, dict):
             continue
         spec = _spec_from(item)
         if spec and spec[2]:
             mcp_id, mcp_name, tool_name, params = spec
-            return {"mcp_id": mcp_id, "mcp_name": mcp_name, "tool_name": tool_name, "params": params}
-    return None
+            out.append({"mcp_id": mcp_id, "mcp_name": mcp_name, "tool_name": tool_name, "params": params})
+    return out
+
+
+def _normalize_tool_call(route: Any) -> dict | None:
+    """Return the FIRST normalized tool call from ``route`` (or None).
+
+    Thin single-item wrapper over ``_normalize_tool_calls`` for callers that
+    only ever handle one tool. A {\"tool_call\": null} reply (router explicitly
+    said no tool) returns None.
+    """
+    if isinstance(route, dict) and route.get("tool_call") is None and "tool_call" in route:
+        # The LLM correctly followed the prompt instructions to return {"tool_call": null, "reason": "..."}
+        return None
+    calls = _normalize_tool_calls(route)
+    return calls[0] if calls else None
 
 
 def _coerce_params_to_schema(params: dict[str, Any], input_schema: dict | None) -> dict[str, Any]:

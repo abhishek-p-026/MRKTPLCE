@@ -135,6 +135,7 @@ import app.services.nlp.planner as planner
 from app.models.client_credential import ClientCredential, generate_client_api_key
 from app.models.mcp import MCPServer, MCPTransportType, MCPServerStatus
 from app.services import client_mcp_access
+from app.services.nlp.routing import _normalize_tool_calls
 
 TRACE_DB_URL = "sqlite+aiosqlite:///:memory:"
 trace_engine = create_async_engine(TRACE_DB_URL, echo=False)
@@ -156,6 +157,8 @@ async def trace_db():
                 capabilities={"tools": [
                     {"name": "search_customers", "description": "List customers",
                      "input_schema": {"type": "object", "properties": {"count": {"type": "boolean"}}}},
+                    {"name": "search_invoices", "description": "List invoices",
+                     "input_schema": {"type": "object", "properties": {"status": {"type": "string"}}}},
                 ]},
                 status=MCPServerStatus.ACTIVE,
             )
@@ -192,6 +195,67 @@ async def _fake_llm_route(*a, **k):
 
 
 @pytest.mark.asyncio
+async def test_flow_repairs_rejected_params(trace_db, monkeypatch, caplog):
+    """A server-side validation rejection (isError=false, Zod-style text) triggers
+    ONE automatic param-repair LLM round-trip and a successful re-execution."""
+    cred = ClientCredential(
+        id=1, client_name="trace-client",
+        api_key_raw=generate_client_api_key(), api_key_masked="mrktplc_ck_****",
+        user_id=1, is_active=True,
+    )
+    async with TraceSession() as session:
+        await client_mcp_access.set_mcp_access(session, cred.id, 1, enabled=True)
+
+    calls = {"llm": 0}
+
+    async def _fake_llm(*a, **k):
+        calls["llm"] += 1
+        if calls["llm"] == 1:  # route: invoices with EMPTY criteria (under-filled)
+            return {"tool_calls": [
+                {"mcp_id": 1, "tool_name": "search_invoices", "params": {}},
+            ], "reason": "list pending invoices"}
+        # repair round-trip: corrected args
+        return {"params": {"criteria": [{"field": "Balance", "value": "0", "operator": ">"}]}}
+
+    class _RepairTools:
+        """Reject empty params like the real QuickBooks server; accept filled ones."""
+
+        def __init__(self):
+            self.executions = []
+
+        async def __call__(self, client_db, mcp, cred, tool_name, params):
+            self.executions.append(params)
+            inner = (params or {}).get("params") or {}
+            if not inner.get("criteria"):
+                return {"content": [{"type": "text", "text":
+                    'Invalid criteria: [{"code":"invalid_union","message":"Required"}] ZodError'}],
+                    "isError": False, "structured_content": None}
+            return {"content": [{"type": "text", "text": "3 pending invoices"}],
+                    "isError": False, "structured_content": None}
+
+    fake_exec = _RepairTools()
+    monkeypatch.setattr(planner, "_llm_json", _fake_llm)
+    monkeypatch.setattr(planner, "_execute_tool", fake_exec)
+
+    with caplog.at_level(logging.INFO, logger="app.services.nlp.planner"):
+        async with TraceSession() as session:
+            result = await planner.nlp_chat(
+                session, session, cred, "how many pending invoices", trace_id="repair-1",
+            )
+
+    assert calls["llm"] == 2, "expected one route + one repair LLM call"
+    assert len(fake_exec.executions) == 2, "expected original + repaired execution"
+    assert fake_exec.executions[1]["params"]["criteria"][0]["field"] == "Balance"
+    assert "3 pending invoices" in result["tool_results"][0]
+    assert result["tool_calls"][0]["params"]["params"]["criteria"][0]["field"] == "Balance"
+    lines = [r.getMessage() for r in caplog.records if "task=repair-1" in r.getMessage()]
+    assert any("nlp_chat param_error" in l for l in lines)
+    assert any("nlp_chat repair task=" in l for l in lines)
+    trace = next((l for l in lines if "flow task=repair-1" in l), "")
+    assert "→ done [total " in trace
+
+
+@pytest.mark.asyncio
 async def test_flow_emits_full_flow_and_llm_mcp_tool(trace_db, monkeypatch, caplog):
     cred = ClientCredential(
         id=1, client_name="trace-client",
@@ -218,7 +282,7 @@ async def test_flow_emits_full_flow_and_llm_mcp_tool(trace_db, monkeypatch, capl
     assert any("nlp_chat inputs" in l for l in lines)
     assert any("nlp_chat llm_route" in l for l in lines)
     assert any("nlp_chat resolve" in l for l in lines)
-    assert any("nlp_chat executed" in l for l in lines)
+    assert any("nlp_chat step" in l for l in lines)
 
     # The summary line captures LLM + MCP(name,id) + tool in one arrowed, grep-able line.
     trace = next((l for l in lines if "flow task=" in l), "")
@@ -247,3 +311,112 @@ async def test_flow_emits_no_tool_branch(trace_db, monkeypatch, caplog):
 
     lines = [r.getMessage() for r in caplog.records if "task=greet-1" in r.getMessage()]
     assert any("nlp_chat no_tool" in l for l in lines), "no_tool branch must be logged"
+
+
+def test_salvage_json_handles_fences_trailing_commas_and_prose():
+    import json as _json
+    from app.services.nlp.llm_client import _salvage_json
+    assert _json.loads(_salvage_json('```json\n{"a": 1,}\n```')) == {"a": 1}
+    assert _json.loads(_salvage_json('Sure! {"a": [1, 2,]} done')) == {"a": [1, 2]}
+    assert _salvage_json('no braces here') is None
+
+
+@pytest.mark.asyncio
+async def test_llm_json_retries_after_malformed_output(monkeypatch):
+    """The live Gemini failure: multi-tool route emitted malformed JSON mid-object.
+    _llm_json must retry once with a corrective message instead of failing the turn."""
+    import app.services.nlp.llm_client as lc
+
+    calls = {"n": 0}
+
+    async def _fake_chat(messages, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return '{"tool_calls": [{"mcp_id": 4,, "tool_name": "x"}], "reason": "r"}'
+        return '{"tool_calls": [{"mcp_id": 4, "tool_name": "x", "params": {}}], "reason": "r"}'
+
+    monkeypatch.setattr(lc, "_llm_chat", _fake_chat)
+    out = await lc._llm_json([{"role": "user", "content": "q"}])
+    assert calls["n"] == 2
+    assert out["tool_calls"][0]["tool_name"] == "x"
+def test_normalize_tool_calls_multi_and_single():
+    # Multi-intent router output (the new tool_calls array) -> all calls, in order.
+    multi = {"tool_calls": [
+        {"mcp_id": 4, "tool_name": "search_customers", "params": {"count": True}},
+        {"mcp_id": 4, "tool_name": "search_invoices", "params": {"status": "pending"}},
+    ], "reason": "count customers and invoices"}
+    calls = _normalize_tool_calls(multi)
+    assert [c["tool_name"] for c in calls] == ["search_customers", "search_invoices"]
+    assert calls[0]["mcp_id"] == 4 and calls[1]["params"] == {"status": "pending"}
+
+    # Single-shape is still recognized as one call.
+    single = {"tool_call": {"mcp_id": 4, "tool_name": "search_customers", "params": {}}}
+    assert [c["tool_name"] for c in _normalize_tool_calls(single)] == ["search_customers"]
+
+    # OpenAI function-call array shape.
+    openai = {"tool_calls": [
+        {"function": {"name": "search_customers", "arguments": "{\"count\":true}"}},
+        {"function": {"name": "search_invoices", "arguments": "{\"status\":\"pending\"}"}},
+    ]}
+    assert [c["tool_name"] for c in _normalize_tool_calls(openai)] == ["search_customers", "search_invoices"]
+
+    # "no tool" null reply -> empty.
+    assert _normalize_tool_calls({"tool_call": None, "reason": "greeting"}) == []
+
+
+async def _fake_llm_multi(*a, **k):
+    """Router picks TWO tools on the same QuickBooks MCP."""
+    return {"tool_calls": [
+        {"mcp_id": 1, "tool_name": "search_customers", "params": {"count": True}},
+        {"mcp_id": 1, "tool_name": "search_invoices", "params": {}},
+    ], "reason": "count customers and invoices"}
+
+
+@pytest.mark.asyncio
+async def test_flow_emits_multi_tool_same_mcp(trace_db, monkeypatch, caplog):
+    cred = ClientCredential(
+        id=1, client_name="trace-client",
+        api_key_raw=generate_client_api_key(), api_key_masked="mrktplc_ck_****",
+        user_id=1, is_active=True,
+    )
+    async with TraceSession() as session:
+        await client_mcp_access.set_mcp_access(session, cred.id, 1, enabled=True)
+
+    monkeypatch.setattr(planner, "_llm_json", _fake_llm_multi)
+    monkeypatch.setattr(planner, "_execute_tool", _FakeTools())
+
+    with caplog.at_level(logging.INFO, logger="app.services.nlp.planner"):
+        async with TraceSession() as session:
+            result = await planner.nlp_chat(
+                session, session, cred, "how many customers and invoices",
+                trace_id="multitool1",
+            )
+
+    lines = [r.getMessage() for r in caplog.records if "task=multitool1" in r.getMessage()]
+    # Every step is logged.
+    assert any("nlp_chat step" in l and "search_customers" in l for l in lines)
+    assert any("nlp_chat step" in l and "search_invoices" in l for l in lines)
+
+    # The flow line chains BOTH tools on the same MCP.
+    trace = next((l for l in lines if "flow task=multitool1" in l), "")
+    assert trace.count("→ mcp=QuickBooks(1).") == 2, trace
+    assert "search_customers" in trace and "search_invoices" in trace
+    assert "(2 tools)" in trace
+    assert "→ done [total " in trace
+
+    # Result aggregates both tool_calls / tool_results.
+    assert len(result["tool_calls"]) == 2
+    assert len(result["tool_results"]) == 2
+    assert result["tool_calls"][0]["tool_name"] == "search_customers"
+    assert result["tool_calls"][1]["tool_name"] == "search_invoices"
+
+def test_param_error_detector_covers_qb_api_failures():
+    from app.services.nlp.planner import _looks_like_param_error
+    qb400 = {"content": [{"type": "text", "text":
+        "Error searching invoices: Error: Request failed with status code 400"}], "isError": False}
+    assert _looks_like_param_error(qb400)  # live-log regression case
+    zod = {"content": [{"type": "text", "text": "Invalid criteria: ZodError invalid_union"}], "isError": False}
+    assert _looks_like_param_error(zod)
+    assert _looks_like_param_error({"isError": True, "content": []})
+    clean = {"content": [{"type": "text", "text": "Count: 34"}], "isError": False}
+    assert not _looks_like_param_error(clean)

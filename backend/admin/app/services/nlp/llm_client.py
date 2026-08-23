@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import Any
 
@@ -43,7 +44,7 @@ async def _llm_chat(
     messages: list[dict[str, str]],
     *,
     temperature: float = 0.0,
-    max_tokens: int = 1500,
+    max_tokens: int = 3000,
     json_mode: bool = False,
 ) -> str:
     """Call the OpenAI-compatible endpoint and return the assistant content."""
@@ -96,17 +97,72 @@ async def _llm_chat(
     return content or ""
 
 
-async def _llm_json(messages: list[dict[str, str]]) -> Any:
-    """Ask the LLM for JSON; returns the parsed dict/list or {} on failure."""
-    content = await _llm_chat(messages, json_mode=True)
-    if not content:
-        return {}
-    text = content.strip()
-    # Strip code fences if the model wrapped JSON in ```json ... ```.
-    if text.startswith("```"):
-        text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-    try:
-        return json.loads(text)
-    except (ValueError, TypeError) as e:
-        logger.warning("LLM returned non-JSON: %s", content[:200])
-        raise ChatError(f"LLM did not return valid JSON: {e}") from e
+def _salvage_json(text: str) -> str | None:
+    """Best-effort cleanup of near-miss LLM JSON.
+
+    Handles the common Gemini slips: markdown fences, prose wrapped around the
+    object, and trailing commas before ``}`` / ``]``. Returns a candidate JSON
+    string (outermost ``{...}`` block) or None when nothing plausible remains.
+    """
+    t = text.strip()
+    if t.startswith("```"):
+        t = t.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    start, end = t.find("{"), t.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    cand = t[start:end + 1]
+    # Trailing commas: {"a": 1,,} / [1, 2,] — the single most common slip.
+    cand = re.sub(r",\s*([}\]])", r"\1", cand)
+    return cand
+
+
+async def _llm_json(messages: list[dict[str, str]], *, attempts: int = 2) -> Any:
+    """Ask the LLM for JSON; returns the parsed dict/list or {} on empty content.
+
+    Tolerates near-miss output instead of failing the whole chat turn:
+    1. Salvage pass — strips fences/prose, removes trailing commas, re-parses.
+    2. Retry pass — one corrective follow-up call asking for valid JSON only
+       (Gemini occasionally emits malformed JSON even in json_mode; a retry at
+       temperature 0 usually emits it correctly).
+    Raises ChatError only when every attempt fails to parse.
+    """
+    msgs = list(messages)
+    last_err: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        content = await _llm_chat(msgs, json_mode=True)
+        if not content:
+            return {}
+        text = content.strip()
+        # Strip code fences if the model wrapped JSON in ```json ... ```.
+        if text.startswith("```"):
+            text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+        try:
+            return json.loads(text)
+        except (ValueError, TypeError) as e:
+            last_err = e
+        # Salvage pass: fences already handled; try wrapper-extraction + comma fix.
+        candidate = _salvage_json(content)
+        if candidate is not None:
+            try:
+                parsed = json.loads(candidate)
+                logger.info(
+                    "llm json salvaged on attempt %d/%d (%s)", attempt, attempts, last_err,
+                )
+                return parsed
+            except (ValueError, TypeError):
+                pass
+        if attempt < attempts:
+            logger.warning(
+                "LLM returned non-JSON (attempt %d/%d): %s — retrying with correction",
+                attempt, attempts, str(last_err)[:200],
+            )
+            msgs = list(messages) + [
+                {"role": "assistant", "content": content[:1500]},
+                {"role": "user", "content": (
+                    f"That was not valid JSON ({last_err}). Output again: ONLY the corrected, "
+                    "complete, valid JSON object — no prose, no markdown, no trailing commas."
+                )},
+            ]
+            continue
+    logger.warning("LLM returned non-JSON after %d attempts: %s", attempts, content[:200])
+    raise ChatError(f"LLM did not return valid JSON: {last_err}")
