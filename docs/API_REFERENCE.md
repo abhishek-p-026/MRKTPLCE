@@ -207,12 +207,18 @@ Simulated execution (no real execution engine).
     "config": {},
     "env_vars": { "QUICKBOOKS_CLIENT_ID": "${QB_CLIENT_ID}" },
     "capabilities": { "tools": [ { "name": "get_customer", "description": "...", "input_schema": {} } ], "prompts": [], "resources": [] },
+    "orchestration_metadata": {
+      "agent_persona": "Senior Accountant",
+      "routing_rules": "Use for invoices, customers, and payments. Do not use for email or messaging.",
+      "supported_capabilities": ["Invoice Creation", "Customer Sync", "Payment Tracking"]
+    },
     "status": "active",
     "created_at": "2026-08-20T10:00:00Z",
     "updated_at": "2026-08-20T10:00:00Z"
   }
 ]
 ```
+`orchestration_metadata` (default `{}`) is the LLM-facing routing hint — `agent_persona` + `routing_rules` + `supported_capabilities`. It is **auto-generated** by the LLM on `discover` (see below) and feeds the Stage-A integration index and the tool-select prompt; admins rarely set it by hand.
 
 ### POST `/api/v1/mcps`
 **Request body**
@@ -227,6 +233,7 @@ Simulated execution (no real execution engine).
   "config": {},
   "env_vars": {},
   "capabilities": {},
+  "orchestration_metadata": {},
   "status": "active"
 }
 ```
@@ -263,6 +270,7 @@ For `platform_internal` servers, `config` holds the full provider contract:
 |------|--------|
 | 400 | `MCP runtime error: <stderr tail>` |
 | 200 | `status: "error"` inside body if connection failed |
+For `platform_internal` servers there is no network process to ping: the endpoint validates the stored `config`, returns `status: "healthy"` with `latency_ms: 0.0`, and lists the config-derived tool names in `capabilities_discovered.tools` (empty list on a broken config).
 
 ### POST `/api/v1/mcps/discover`
 Discover capabilities from an existing server **or** an ad-hoc (unsaved) one.
@@ -285,9 +293,15 @@ Discover capabilities from an existing server **or** an ad-hoc (unsaved) one.
     "tools": [ { "name": "store", "description": "...", "input_schema": { "type": "object", "properties": {} } } ],
     "prompts": [],
     "resources": []
+  },
+  "orchestration_metadata": {
+    "agent_persona": "...",
+    "routing_rules": "...",
+    "supported_capabilities": ["..."]
   }
 }
 ```
+For a **stored** server (`mcp_id` given), the endpoint also **auto-generates `orchestration_metadata`** via the LLM (using `render_orchestration_generation_prompt`) when the row has none, then persists both `capabilities` and `orchestration_metadata` onto the `MCPServer` row. For an **ad-hoc** (transient, `id=0`) server the metadata is still generated and returned but nothing is persisted. If the LLM call fails, `orchestration_metadata` falls back to `{}` and discovery still succeeds. (`platform_internal` servers return their static tool catalog with `prompts: []`, `resources: []`.)
 Discovered tools are cached onto the stored `MCPServer.capabilities`.
 
 ---
@@ -567,6 +581,7 @@ Run `tools/list` (or read the platform-internal catalog). Requires the integrati
 }
 ```
 **403** `{"detail": "MCP integration is disconnected for this client"}` · **401** `{"detail": "Provider not connected for this client"}` · **400/502** discovery failure.
+Like the admin `discover`, this caches the discovered `capabilities` onto the stored `MCPServer` row and — if the row has none yet — **auto-generates and persists `orchestration_metadata`** via the LLM so the planner's Stage-A index and tool-select prompt stay current. The generated metadata is not echoed in the response (only `capabilities` is).
 
 ### POST `/api/v1/client/mcps/{mcp_id}/call`
 Execute a tool on an MCP (real runtime or platform-internal executor, with automatic token refresh).
@@ -729,21 +744,48 @@ user message).
 ### GET `/api/v1/client/chat/{task_id}`
 Poll the task until `status` is `done` or `error` (TTL 600 s). Owner-scoped — only the issuing client can read it.
 
-**Response `200 OK` — done**
+**Response `200 OK` — done (single tool)**
 ```json
 {
   "task_id": "4f2a9c1e5b3d4f8a9b0c1d2e3f4a5b6c",
   "status": "done",
-  "reply": "Sent your WhatsApp message to 919876543210.",
+  "reply": "Tool executed: WhatsApp (Personal) → send_text.",
   "tool_calls": [
     { "mcp_id": 2, "mcp_name": "WhatsApp (Personal)", "tool_name": "send_text", "params": { "to": "919876543210", "body": "hello" } }
   ],
   "tool_results": [ "{\"result\":{\"success\":true,\"message\":\"Message sent\"},\"status\":200}" ],
   "tool_call": { "mcp_id": 2, "mcp_name": "WhatsApp (Personal)", "tool_name": "send_text", "params": { "to": "919876543210", "body": "hello" } },
   "tool_result": "{\"result\":{\"success\":true,\"message\":\"Message sent\"},\"status\":200}",
+  "suggested_connection": null,
   "error": null
 }
 ```
+**Response `200 OK` — done (multi-intent query, several tools across integrations)**
+```json
+{
+  "task_id": "4f2a9c1e5b3d4f8a9b0c1d2e3f4a5b6c",
+  "status": "done",
+  "reply": "Executed 3 tools:\n1) QuickBooks Online.search_invoices ✓\n2) notionApi.API-post-page ✓\n3) Gmail (Google).send_message ✓",
+  "tool_calls": [
+    { "mcp_id": 1, "mcp_name": "QuickBooks Online", "tool_name": "search_invoices", "params": { "criteria": { "status": "pending" } } },
+    { "mcp_id": 3, "mcp_name": "notionApi", "tool_name": "API-post-page", "params": { "parent": { "type": "workspace", "workspace": true }, "children": ["..."] } },
+    { "mcp_id": 4, "mcp_name": "Gmail (Google)", "tool_name": "send_message", "params": { "to": "abhishekkumar88109@gmail.com", "subject": "Summary", "body": "..." } }
+  ],
+  "tool_results": [ "{...raw QBO result...}", "{...raw Notion result...}", "{...raw Gmail result...}" ],
+  "tool_call": [
+    { "mcp_id": 1, "mcp_name": "QuickBooks Online", "tool_name": "search_invoices", "params": { "criteria": { "status": "pending" } } },
+    { "mcp_id": 3, "mcp_name": "notionApi", "tool_name": "API-post-page", "params": { "parent": { "type": "workspace", "workspace": true }, "children": ["..."] } },
+    { "mcp_id": 4, "mcp_name": "Gmail (Google)", "tool_name": "send_message", "params": { "to": "abhishekkumar88109@gmail.com", "subject": "Summary", "body": "..." } }
+  ],
+  "tool_result": [ "{...raw QBO result...}", "{...raw Notion result...}", "{...raw Gmail result...}" ],
+  "suggested_connection": null,
+  "error": null
+}
+```
+> **The `reply` is deterministic — there is NO LLM summarization of tool output.**
+> - 1 successful tool → `"Tool executed: <mcp_name> → <tool_name>."`
+> - N tools → `"Executed N tools:\n1) <mcp>.<tool> ✓\n2) <mcp>.<tool> ❌ — <reason>…"` (a failed step gets `❌` and its reason, but does **not** abort the other steps).
+> The raw MCP results are returned verbatim in `tool_results` (JSON strings). When exactly one tool ran, `tool_call`/`tool_result` are scalars; when several ran they are arrays. `suggested_connection` is non-null only on the **no-tool** path when the request needs an integration the client has not connected — the planner then suggests the provider id to connect.
 **Response `200 OK` — error**
 ```json
 {
@@ -754,6 +796,7 @@ Poll the task until `status` is `done` or `error` (TTL 600 s). Owner-scoped — 
   "tool_results": null,
   "tool_call": null,
   "tool_result": null,
+  "suggested_connection": null,
   "error": "LLM_BASE_URL is not configured"
 }
 ```
@@ -769,7 +812,7 @@ List the calling client's saved conversations, newest-activity first.
     "thread_id": "a1b2c3...",
     "title": "Send a WhatsApp text to 919876543210",
     "message_count": 2,
-    "last_message": "Sent your WhatsApp message to 919876543210.",
+    "last_message": "Tool executed: WhatsApp (Personal) → send_text.",
     "created_at": "2026-08-21T10:00:00+00:00",
     "updated_at": "2026-08-21T10:00:05+00:00"
   }
@@ -790,14 +833,16 @@ Read back one thread's messages, oldest-first. Owner-scoped.
     "content": "Send a WhatsApp text to 919876543210 saying hello",
     "tool_calls": [],
     "tool_results": [],
+    "suggested_connection": null,
     "created_at": "2026-08-21T10:00:00+00:00"
   },
   {
     "id": 2,
     "role": "assistant",
-    "content": "Sent your WhatsApp message to 919876543210.",
+    "content": "Tool executed: WhatsApp (Personal) → send_text.",
     "tool_calls": [{ "mcp_id": 2, "mcp_name": "WhatsApp (Personal)", "tool_name": "send_text", "params": {} }],
     "tool_results": [ "{\"result\":{\"success\":true,\"message\":\"Message sent\"},\"status\":200}" ],
+    "suggested_connection": null,
     "created_at": "2026-08-21T10:00:05+00:00"
   }
 ]

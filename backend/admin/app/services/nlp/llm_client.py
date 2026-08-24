@@ -6,6 +6,7 @@ SDK swap, Anthropic, …) touch only this module.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -66,11 +67,36 @@ async def _llm_chat(
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
     started = time.monotonic()
-    try:
-        async with httpx.AsyncClient(timeout=settings.LLM_TIMEOUT) as client:
-            resp = await client.post(url, headers=_chat_headers(), json=payload)
-    except httpx.HTTPError as e:
-        raise ChatError(f"LLM request failed: {e}") from e
+    resp = None
+    for attempt in range(1, 3):  # one automatic retry for transient failures
+        try:
+            async with httpx.AsyncClient(timeout=settings.LLM_TIMEOUT) as client:
+                resp = await client.post(url, headers=_chat_headers(), json=payload)
+        except httpx.TimeoutException as e:
+            # Provider didn't respond in time (httpx timeout messages are often
+            # EMPTY strings — always carry the exception type into the log).
+            if attempt < 2:
+                logger.warning(
+                    "llm timeout (attempt %d/2, timeout=%ss) — retrying once",
+                    attempt, settings.LLM_TIMEOUT,
+                )
+                await asyncio.sleep(1.5)
+                continue
+            raise ChatError(
+                f"LLM timed out after {settings.LLM_TIMEOUT}s "
+                f"({type(e).__name__}) — provider did not respond in time"
+            ) from e
+        except httpx.HTTPError as e:
+            raise ChatError(
+                f"LLM request failed: {type(e).__name__}: {str(e) or '(no message)'}"
+            ) from e
+        if str(resp.status_code) not in ("429", "500", "502", "503") or attempt == 2:
+            break
+        logger.warning(
+            "llm transient status %s (attempt %d/2) — retrying once",
+            resp.status_code, attempt,
+        )
+        await asyncio.sleep(1.5)
 
     duration_ms = round((time.monotonic() - started) * 1000, 1)
     if resp.status_code >= 400:

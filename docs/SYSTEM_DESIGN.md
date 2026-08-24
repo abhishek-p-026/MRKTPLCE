@@ -339,7 +339,8 @@ Gateway Request
       ▼
 ┌──────────────────────────────┐
 │ Session Key                  │
-│ (server_id, client_id)       │
+│ (server_id,                  │
+│  client_credential_id)       │
 └──────────────┬───────────────┘
                ▼
        ┌─────────────────┐
@@ -572,70 +573,98 @@ WHATSAPP PERSONAL BRIDGE FLOW
       Client UI
 ```
 
-### 4.7 NLP Chat Agent Loop
+### 4.7 NLP Chat Planner (multi-stage)
 
 ```text
-NLP CHAT AGENT LOOP
+NLP CHAT PLANNER  (nlp_chat — multi-stage, NO LLM summarization)
 
-┌────────────────────────────┐
-│ POST /client/chat          │
-│ User message               │
-└─────────────┬──────────────┘
-              ▼
-┌────────────────────────────┐
-│ Create owner-scoped task   │
-└─────────────┬──────────────┘
-              ▼
-┌────────────────────────────┐
-│ Return task_id + queued    │
-└─────────────┬──────────────┘
-              ▼
-┌────────────────────────────┐
-│ LLM Router                 │
-│ Public tool manifest only  │
-└─────────────┬──────────────┘
-              ▼
-       ┌──────────────┐
-       │ Tool call?   │
-       └──────┬───────┘
-          Yes │       │ No
-              │       └──────────────────┐
-              ▼                          │
-┌────────────────────────────┐            │
-│ Normalize tool name       │            │
-│ + parameters               │            │
-└─────────────┬──────────────┘            │
-              ▼                           │
-┌────────────────────────────┐            │
-│ Execute MCP / Provider    │            │
-│ tool                       │            │
-└─────────────┬──────────────┘            │
-              ▼                           │
-┌────────────────────────────┐            │
-│ Store tool result          │            │
-└─────────────┬──────────────┘            │
-              ▼                           │
-       ┌──────────────┐                   │
-       │ Steps < 6?   │                   │
-       └──────┬───────┘                   │
-          Yes │       │ No                │
-              │       └───────────────────┤
-              └──────────▶ LLM Router     │
-                                         │
-                                         ▼
-                              ┌──────────────────────┐
-                              │ LLM Summarizer       │
-                              └──────────┬───────────┘
-                                         ▼
-                              ┌──────────────────────┐
-                              │ Task = done          │
-                              └──────────┬───────────┘
-                                         ▼
-                              GET /client/chat/{id}
-                                         │
-                                         ▼
-                              Reply + tool calls
-                              + tool results
+┌──────────────────────────────┐
+│ POST /client/chat            │
+│ message (+ optional thread)  │
+└──────────────┬───────────────┘
+               ▼
+┌──────────────────────────────┐
+│ Persist user msg + thread    │  data plane (agent_client.db)
+│ Create owner-scoped task     │  trace_id == task_id (log key)
+│ Return task_id + "queued"    │
+└──────────────┬───────────────┘
+               ▼  (background)
+┌──────────────────────────────┐
+│ Load active MCPs, partition  │  relevance pre-rank + identity net
+│ connected / unconnected      │  (user-named MCPs force-kept)
+└──────────────┬───────────────┘
+               ▼
+        ┌──────────────────┐
+        │ connected ≥ 3 ?  │  _MCP_SELECT_MIN_MCPS = 3
+        └───────┬──────────┘
+           Yes  │     No → use all connected (skip Stage A)
+                ▼
+┌──────────────────────────────┐
+│ STAGE A — Integration select │  compact schema-less index
+│ LLM picks selected_mcp_ids   │  (orchestration_metadata caps +
+│ (force-include user-named)   │   tool-name list, NO schemas)
+└──────────────┬───────────────┘
+               ▼
+┌──────────────────────────────┐
+│ STAGE B — Tool select        │  asyncio.gather, ONE LLM call
+│ parallel per integration      │  per selected MCP
+│   rank tools (_rel_scorer)   │  relevance = name×6 / substr×4 /
+│   pack top schemas (≤9000)   │   integration×3 / prose×1
+│   + other_tools stubs         │  MULTIPLE tools per MCP allowed
+└──────────────┬───────────────┘
+               ▼
+        ┌───────────────────────┐
+        │ Any selector failed   │  legacy combined-route
+        │ OR all calls empty?   │  safety net (preserves
+        └───────┬───────────────┘  suggested_connection UX)
+           Yes  │     No → planned_calls = Stage B union
+                ▼
+┌──────────────────────────────┐
+│ EXECUTION LOOP  (≤3 passes)   │  _MAX_ROUTE_PASSES = 3
+│ for each pending call:        │  (initial + up to 2 continuations)
+│   resolve mcp + normalize     │
+│   name + coerce params        │  failed step -> ❌ but does NOT
+│   execute (MCP runtime OR     │  abort the other steps
+│   platform-internal executor) │
+│   raw result stored verbatim  │
+└──────────────┬───────────────┘
+               ▼
+        ┌──────────────────────┐
+        │ pass < 3 AND more    │
+        │ actions missing?     │  continuation checker:
+        └───────┬──────────────┘  LLM emits action_check[]
+           Yes  │     No           (met/missing) + tool_calls;
+                │     │            done-guard overrides a
+                ▼     ▼            premature "done" while any
+        ┌─────────────────────┐  action is "missing";
+        │ Continuation pass:  │  one-shot param repair on
+        │ re-route missing    │  _looks_like_param_error
+        │ calls (schemas      │
+        │ forced back in)     │
+        └─────────┬───────────┘
+                  │
+                  └──▶ back to EXECUTION LOOP
+                              │
+                              ▼
+┌──────────────────────────────┐
+│ DETERMINISTIC REPLY          │  NO summarizer — raw results
+│ 1 tool  -> "Tool executed:   │  returned verbatim
+│            <mcp> → <tool>."  │
+│ N tools -> "Executed N tools: │
+│   1) <mcp>.<tool> ✓          │  suggested_connection set
+│   2) <mcp>.<tool> ❌ — …"    │  only on the no-tool path
+└──────────────┬───────────────┘
+               ▼
+┌──────────────────────────────┐
+│ Persist assistant reply +    │  data plane (chat_messages)
+│ tool_calls + tool_results +  │  status=done | error
+│ suggested_connection         │
+└──────────────┬───────────────┘
+               ▼
+        GET /client/chat/{task_id}  (poll, 600s TTL)
+               ▼
+   reply + tool_calls[] + tool_results[]
+   + tool_call + tool_result + suggested_connection + error
 ```
 
 ## 5. Security Architecture
@@ -857,16 +886,18 @@ UNIFIED NLP + MCP + PROVIDER ARCHITECTURE
 └──────────┬───────────┘
            ▼
 ┌──────────────────────┐
-│ Async Chat Task      │
+│ Async Chat Task      │  owner-scoped, trace_id == task_id
 └──────────┬───────────┘
            ▼
 ┌──────────────────────┐
-│ LLM Router           │
-│ Public tool manifest │
+│ Stage A — select      │  compact MCP index (orchestration_metadata
+│ integrations (LLM)    │  capabilities + tool names, NO schemas)
 └──────────┬───────────┘
            ▼
 ┌──────────────────────┐
-│ Tool Selection       │
+│ Stage B — select tools│  parallel, ONE LLM call per integration;
+│ per integration (LLM)  │  MULTIPLE tools per MCP allowed; relevance-
+│                       │  ranked schemas (≤9000) + other_tools stubs
 └──────────┬───────────┘
            │
      ┌─────┼───────────────┐
@@ -887,23 +918,35 @@ stdio/SSE/HTTP   REST APIs        WhatsApp
      └──────────────┼────────────────┘
                     ▼
           ┌────────────────────┐
-          │ Tool Result        │
-          └─────────┬──────────┘
+          │ Raw Tool Results    │  verbatim, per call (failed steps
+          └─────────┬──────────┘  get ❌ but don't abort siblings)
                     │
                     ▼
               Async Chat Task
                     │
           ┌─────────┴─────────┐
-          │ Done or max 6?    │
-          └─────────┬─────────┘
-                    ▼
+          │ pass < 3 AND      │  continuation checker: action_check[]
+          │ actions missing?  │  (met/missing) + done-guard
+          └────┬─────────┬─────┘
+            Yes│         │No
+               ▼         │
+        ┌──────────────┐│
+        │ Re-route     ││  missing calls get schemas forced
+        │ missing calls││  back in; one-shot param repair
+        └──────┬───────┘│
+               └──▶ loop─┘
+                         │
+                         ▼
           ┌────────────────────┐
-          │ LLM Summary        │
+          │ Deterministic Reply│  NO LLM summarizer —
+          │ "Tool executed:    │  raw results returned as-is
+          │  <mcp> → <tool>."  │
+          │ / "Executed N ..." │
           └─────────┬──────────┘
                     ▼
           ┌────────────────────┐
-          │ Client Response    │
-          └────────────────────┘
+          │ Client Response    │  reply + tool_calls[] +
+          └────────────────────┘  tool_results[] + suggested_connection
 ```
 
 ## 9. Configuration Flow
@@ -1101,6 +1144,8 @@ Client Gateway ───────▶ Control Plane DB
 - **Transport-aware MCP runtime:** supports stdio, SSE, and streamable HTTP with pooled per-client sessions.
 - **Config-driven providers:** platform-internal integrations use declarative authentication and HTTP tool definitions.
 - **Per-client isolation:** credentials, provider connections, MCP access, chat tasks, and MCP sessions are scoped to the client credential.
-- **Bounded agent execution:** NLP routing is limited to six tool-execution steps before summarization.
+- **Multi-stage NLP planner:** Stage A selects integrations from a compact schema-less index; Stage B runs parallel per-integration tool selection (one LLM call each) and may pick **multiple tools per MCP**; a legacy combined-route safety net preserves the connect-suggestion UX.
+- **Bounded, deterministic agent execution:** the execution loop runs at most 3 route passes (initial + ≤2 continuations) gated by an `action_check` continuation checker with a done-guard; tool output is **never** sent back to the LLM — the reply is a deterministic string (`"Tool executed: <mcp> → <tool>."` or `"Executed N tools: … ✓/❌"`) and raw results are returned verbatim.
+- **LLM-generated orchestration metadata:** `discover` auto-generates `orchestration_metadata` (`agent_persona` + `routing_rules` + `supported_capabilities`) per MCP and persists it; it drives the Stage A index and the tool-select prompt.
 - **Encrypted secrets:** Fernet protects API keys, OAuth tokens, and provider credential fields.
 - **Dockerized deployment:** frontends, backends, WhatsApp bridge, MCP servers, databases, and runtime dependencies operate within the Docker topology.
